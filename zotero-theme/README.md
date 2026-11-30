@@ -21,7 +21,27 @@
 | 原理依赖 | Zotero 7+ 的 `--material-*` CSS 变量；旧版可能需微调 |
 | 生成脚本 | 需要 Python + Pillow（`pip install Pillow`）；**直接用附带的 `wallpaper.jpg` 不需要 Python** |
 
-## 安装（3 步）
+## 一键安装（Windows，推荐）
+
+先**完全退出 Zotero**（Zotero 退出时会重写 `prefs.js`，开着改会被覆盖），然后在 PowerShell 里：
+
+```powershell
+cd zotero-theme
+.\install.ps1
+
+# 有多个 profile、或想指定目录：
+.\install.ps1 -ProfileDir "C:\Users\<你>\AppData\Roaming\Zotero\Zotero\Profiles\xxxx.default"
+```
+
+脚本会自动：找到 profile → 把 `userChrome.css` 和 `wallpaper.jpg` 复制到 `chrome/` →
+把 `toolkit.legacyUserProfileCustomizations.stylesheets` 设为 `true`（若原本是 `false` 则改为 `true`）
+→ 提示重启。重复运行可用来刷新主题文件。
+
+非 Windows，或想自己控制每一步，走下面的手动方式。
+
+---
+
+## 手动安装（3 步）
 
 ### 1. 找到 Zotero 配置文件目录
 
