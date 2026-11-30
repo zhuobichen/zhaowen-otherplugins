@@ -125,8 +125,10 @@ python mark_important.py --collections 深度学习 --apply  # 整个子类
 |---|---|
 | `collection-tags`（本仓库根目录） | 条目列表里的层级彩色分类列、重点标记、右键菜单 |
 | [`litmap`](litmap/README.md) | 生成文献地图：引用网络、语义聚类、时间×分类、地理分布 |
+| [`zotero-theme`](zotero-theme/README.md) | 给 Zotero 加壁纸 / 自定义界面配色（纯 `userChrome.css`，不是插件） |
 
 文献地图是一个自包含的 HTML，四个二维视图，离线可用。菜单在 **工具 → 生成文献地图**。
+`zotero-theme` 不装插件，只往配置目录放两个文件、打开一个开关即可，详见其 README。
 
 ---
 

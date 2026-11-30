@@ -1,0 +1,46 @@
+/* ============================================================
+   Zotero 壁纸 + 界面自定义
+   ------------------------------------------------------------
+   原理：Zotero 10 的背景由 :root 上的 CSS 变量控制，覆盖变量即可
+        让壁纸从各面板透出来，无需改窗口透明度。
+   换壁纸：把图片放进本 chrome/ 目录，把下面 background-image 改成
+        url("你的图片.jpg") center/cover no-repeat
+   关闭壁纸：删掉本文件即可（prefs.js 里的开关留着无妨）
+   ============================================================ */
+
+/* ---------- 1. 壁纸画布 ---------- */
+window,
+#main-window {
+  background-image: url("wallpaper.jpg") !important;
+  background-attachment: fixed !important;
+  background-size: cover !important;
+  background-position: center !important;
+  background-repeat: no-repeat !important;
+}
+
+/* ---------- 2. 让各面板透出壁纸（覆盖 Zotero 的 CSS 变量） ---------- */
+:root,
+window,
+#main-window {
+  --color-background: rgba(255, 255, 255, 0.62) !important;
+  --material-background: rgba(255, 255, 255, 0.62) !important;
+  --color-stripe: rgba(255, 255, 255, 0.22) !important;
+  --color-stripe-on-background: rgba(255, 255, 255, 0.34) !important;
+  --material-stripe: rgba(255, 255, 255, 0.34) !important;
+  --color-sidepane: rgba(255, 255, 255, 0.48) !important;
+  --material-sidepane: rgba(255, 255, 255, 0.48) !important;
+  --color-toolbar: rgba(255, 255, 255, 0.34) !important;
+  --material-toolbar: rgba(255, 255, 255, 0.34) !important;
+  --color-tabbar: rgba(255, 255, 255, 0.34) !important;
+  --material-tabbar: rgba(255, 255, 255, 0.34) !important;
+  --color-quinary-on-background: rgba(255, 255, 255, 0.55) !important;
+  --color-quarternary-on-background: rgba(255, 255, 255, 0.66) !important;
+}
+
+/* ---------- 3. 选中行保持醒目 ---------- */
+:root { --selected-item-background: rgba(64, 114, 229, 0.72) !important; }
+
+/* ---------- 4. 可读性微调 ---------- */
+#itemtree,
+richlistbox,
+treechildren { font-size: 12.5px !important; }
