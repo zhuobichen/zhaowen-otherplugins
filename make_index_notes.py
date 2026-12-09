@@ -1,18 +1,27 @@
 """Generate one index note per classification sub-collection.
 
 Usage:
-    python make_index_notes.py                 # dry run: show counts
+    python make_index_notes.py                 # dry run: show what would change
     python make_index_notes.py --apply         # write / update the notes
     python make_index_notes.py --only 深度学习 --apply
-
+    python make_index_notes.py --only "综述 > 机器学习" --apply
 
 Each note lists every item in the sub-collection with a clickable
-``zotero://select/library/items/KEY`` link and the first sentence of its note.
-The note is then added to that same collection and tagged ``分类索引`` so it is
-findable in one place.
+``zotero://select/library/items/KEY`` link and a one-paragraph summary taken
+from that item's own note.
 
-Idempotent: an existing ``分类索引：<sub>`` note is updated in place rather than
-duplicated.
+Summary rules (v2 — fixes hard-cut mid-sentence):
+  * drop the boilerplate header (``摘要笔记｜``, ``年份：``, ``来源：``, ``分类：``)
+  * prefer the body after ``核心贡献`` / ``核心结论`` / ``主要发现`` / ``主要结果``
+  * keep whole sentences up to ``SUMMARY_LIMIT`` chars, then append ``…``
+    only when something was actually dropped
+
+Sub-collections are discovered from the database (no hardcoded list), keyed by
+collectionID, so two collections that share a name (``方法 > 机器学习`` and
+``综述 > 机器学习``) no longer collide.
+
+Idempotent: an existing ``分类索引：<label>`` note is updated in place rather
+than duplicated.
 """
 from __future__ import annotations
 
@@ -20,34 +29,104 @@ import argparse
 import json
 import re
 import sqlite3
-import shutil
-import tempfile
 import urllib.request
 from pathlib import Path
 
 ZOT = Path(r"E:\CodeProject\Zotero")
 MCP_URL = "http://127.0.0.1:23120/mcp"
 TAG = "分类索引"
+SUMMARY_LIMIT = 320
 
-# Collection name -> the parent's display order is handled by the plugin; here
-# we only need a stable iteration order for reporting.
-SUBS = [
-    "统计地统计", "机器学习", "深度学习", "数据同化与集合",
-    "产品互比与选择敏感性", "长期趋势与断点", "健康与暴露影响", "数据谱系与验证方法",
-]
+# Top-level containers we index under. Sub-collections of anything else are ignored.
+ROOTS = ("应用", "方法", "综述")
+
+# Marker that starts the substantive part of a note.
+BODY_MARKERS = ("核心贡献", "核心结论", "主要发现", "主要结果", "核心摘要", "一句话")
+
+# Sentence terminators: Chinese punctuation, or ". " before a capital / end.
+SENT_END = re.compile(r"[。！？；!?;]|\.(?=\s|$)")
 
 
 def snapshot() -> Path:
-    tmp = Path(tempfile.gettempdir()) / "zt_batch"
-    tmp.mkdir(exist_ok=True)
+    src = ZOT / "zotero.sqlite"
+    tmp = Path(ZOT.parent) / "_idx_snapshot.sqlite"
     for suffix in ("", "-wal", "-shm"):
-        src = ZOT / ("zotero.sqlite" + suffix)
-        if src.exists():
-            shutil.copy2(src, tmp / ("zotero.sqlite" + suffix))
-    return tmp / "zotero.sqlite"
+        part = Path(str(src) + suffix)
+        if part.exists():
+            dest = Path(str(tmp) + suffix)
+            dest.write_bytes(part.read_bytes())
+    return tmp
 
 
-def load(con, sub):
+def strip_html(html: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def drop_boilerplate(text: str) -> str:
+    """Remove the 摘要笔记 header and the 年份/来源/分类 metadata run-in."""
+    # Remove leading "摘要笔记｜作者 (年) 标题"
+    text = re.sub(r"^摘要笔记[｜|]\s*", "", text)
+    # Prefer the body after the first marker
+    for marker in BODY_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            return text[idx + len(marker):].lstrip(" ：:，,。")
+    # Fallback: cut everything through the last "分类 ：... " segment
+    m = re.search(r"分类\s*[:：][^。]{0,40}?[。\s]", text)
+    if m:
+        return text[m.end():].strip()
+    return text
+
+
+def summarize(html: str, limit: int = SUMMARY_LIMIT) -> str:
+    """One-paragraph summary that never stops mid-sentence."""
+    text = drop_boilerplate(strip_html(html))
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[: limit + 80]
+    # Walk sentence ends inside the limit and keep the last one
+    last = None
+    for m in SENT_END.finditer(window):
+        if m.end() <= limit:
+            last = m.end()
+        else:
+            break
+    if last and last >= limit * 0.4:
+        return text[:last].rstrip() + " …"
+    # No usable sentence boundary — cut on a word boundary and flag it
+    cut = window.rfind(" ", 0, limit)
+    cut = cut if cut > limit * 0.6 else limit
+    return text[:cut].rstrip(" ，,") + " …"
+
+
+def discover(con) -> list[tuple[int, str, str, str]]:
+    """Return every indexable sub-collection as (id, root, name, label)."""
+    cur = con.cursor()
+    roots = {name: cid for cid, name in
+             cur.execute("SELECT collectionID, collectionName FROM collections")
+             if name in ROOTS}
+    out = []
+    names = {}
+    for cid, name, parent in cur.execute(
+            "SELECT collectionID, collectionName, parentCollectionID FROM collections"):
+        if parent in roots.values():
+            root = next(r for r, i in roots.items() if i == parent)
+            out.append([cid, root, name])
+            names.setdefault(name, []).append(cid)
+    # Disambiguate duplicate leaf names by prefixing the root
+    result = []
+    for cid, root, name in out:
+        label = name if len(names[name]) == 1 else f"{root} > {name}"
+        result.append((cid, root, name, label))
+    result.sort(key=lambda x: (ROOTS.index(x[1]), x[2]))
+    return result
+
+
+def load(con, collection_id: int):
     cur = con.cursor()
     rows = cur.execute(
         """
@@ -62,38 +141,26 @@ def load(con, sub):
            WHERE id.itemID = i.itemID AND f.fieldName = 'date') AS date,
           (SELECT n.note FROM itemNotes n
              WHERE n.parentItemID = i.itemID LIMIT 1) AS note
-        FROM collections c
-        JOIN collectionItems ci ON ci.collectionID = c.collectionID
+        FROM collectionItems ci
         JOIN items i ON i.itemID = ci.itemID
         JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
-        WHERE c.collectionName = ? AND it.typeName <> 'note'
+        WHERE ci.collectionID = ? AND it.typeName <> 'note'
         ORDER BY CASE WHEN date IS NULL OR date = '' THEN 1 ELSE 0 END, date, i.key
         """,
-        (sub,),
+        (collection_id,),
     ).fetchall()
-    col = cur.execute(
-        "SELECT collectionID, key FROM collections WHERE collectionName = ?",
-        (sub,),
-    ).fetchone()
+    col = cur.execute("SELECT collectionID, key FROM collections WHERE collectionID = ?",
+                      (collection_id,)).fetchone()
     return rows, col
 
 
-def plain(html, limit=220):
-    if not html:
-        return ""
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&")
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:limit]
-
-
-def build(sub, rows):
+def build(label: str, rows) -> str:
     note_has = [r for r in rows if r[3]]
     no_date = [r for r in rows if not (r[2] or "").strip()]
     lines = [
-        f"# 分类索引：{sub}",
+        f"# 分类索引：{label}",
         "",
-        f"本笔记由分类子集 `{sub}` 自动汇总，共 {len(rows)} 篇。点击标题跳转到条目。",
+        f"本笔记由分类子集 `{label}` 自动汇总，共 {len(rows)} 篇。点击标题跳转到条目。",
         "",
         f"- 有笔记：{len(note_has)} 篇",
         f"- 无笔记：{len(rows) - len(note_has)} 篇",
@@ -107,7 +174,7 @@ def build(sub, rows):
         safe = (title or key).replace("[", "(").replace("]", ")")
         lines.append(f"### {year} · [{safe}](zotero://select/library/items/{key})")
         lines.append("")
-        summary = plain(note)
+        summary = summarize(note) if note else ""
         lines.append(f"*{summary}*" if summary else "*(暂无笔记)*")
         lines.append("")
     return "\n".join(lines)
@@ -146,26 +213,33 @@ def call(session, tool, arguments):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--only", help="single sub-collection name")
+    parser.add_argument("--only", help="single sub-collection name or 'root > name'")
     args = parser.parse_args()
 
     con = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
-    targets = [args.only] if args.only else SUBS
-    plan = {}
-    for sub in targets:
-        rows, col = load(con, sub)
-        plan[sub] = {"rows": rows, "collection": col}
-        print(f"{sub:16s} {len(rows):3d} 篇  collection={col[0] if col else '?'}")
+    subs = discover(con)
+    if args.only:
+        subs = [s for s in subs if args.only in (s[2], s[3])]
+        if not subs:
+            print(f"no sub-collection matched {args.only!r}")
+            return 1
+
+    plan = []
+    for cid, root, name, label in subs:
+        rows, col = load(con, cid)
+        plan.append({"id": cid, "root": root, "name": name,
+                     "label": label, "rows": rows, "collection": col})
+        print(f"{label:28s} {len(rows):3d} 篇  collection={col[0] if col else '?'} key={col[1] if col else '?'}")
     con.close()
 
-    # Find existing index notes so re-runs update instead of duplicating.
     init, sid = mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                      "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                                 "clientInfo": {"name": "batch", "version": "1"}}})
     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
 
-    # Locate existing index notes straight from the database: Zotero's search
-    # index does not match a note whose first line is a Markdown heading.
+    # Locate existing index notes straight from the database.
+    # The note body is HTML, so a label containing ">" comes back as "&gt;";
+    # unescape before matching or every run would create a duplicate.
     existing = {}
     con2 = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
     for key, note in con2.execute("""
@@ -176,34 +250,36 @@ def main():
     """):
         m = re.search(r"分类索引：([^<\n]+)", note or "")
         if m:
-            existing[m.group(1).strip()] = key
+            label = (m.group(1).strip()
+                     .replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
+            existing[label] = key
     con2.close()
-    print(f"\n已有索引笔记: {existing}")
+    print(f"\n已有索引笔记: {len(existing)} 个")
 
     if not args.apply:
         print("\ndry run; pass --apply to write")
         return 0
 
-    for sub, data in plan.items():
-        note = build(sub, data["rows"])
-        title_key = existing.get(sub)
+    for data in plan:
+        label = data["label"]
+        note = build(label, data["rows"])
+        title_key = existing.get(label)
         if title_key:
             call(sid, "write_note", {"action": "update", "noteKey": title_key,
                                      "content": note})
-            key = title_key
-            action = "updated"
+            key, action = title_key, "updated"
         else:
             res = call(sid, "write_note", {"action": "create", "content": note})
             key = res.get("data", {}).get("noteKey")
             action = "created"
         if not key:
-            print(f"  {sub}: FAILED {res}")
+            print(f"  {label}: FAILED")
             continue
         if data["collection"]:
             call(sid, "add_items_to_collection",
                  {"collectionKey": data["collection"][1], "itemKeys": [key]})
         call(sid, "write_tag", {"action": "add", "itemKey": key, "tags": [TAG]})
-        print(f"  {sub:16s} {action} {key}  ({len(note)} chars)")
+        print(f"  {label:28s} {action} {key}  ({len(note)} chars)")
     return 0
 
 
