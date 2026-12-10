@@ -6,8 +6,8 @@
     "homepage_url": "https://github.com/zhuobichen/zhaowen-otherplugins",
     "author": "zhuobichen",
     "icons": {
-        "48": "chrome/content/icons/suite.svg",
-        "96": "chrome/content/icons/suite.svg"
+        "48": "chrome/content/icons/suite-48.png",
+        "96": "chrome/content/icons/suite-96.png"
     },
     "applications": {
         "zotero": {
