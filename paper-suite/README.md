@@ -1,0 +1,128 @@
+# Paper Suite
+
+一个 Zotero 插件，装进去就有三样东西：
+
+| 功能 | 位置 | 需要联网吗 |
+| --- | --- | --- |
+| **Category** 列——每条文献所在的分类路径，按方法/应用着色 | 条目列表表头右键 · 勾选 `Category` | 不需要 |
+| **文献地图**——引用网络 / 语义聚类 / 时间×分类 / 地理分布 / 自动分析 | 工具菜单 · `文献地图` | 部分需要（拉取 OpenCitations 引用数据） |
+| **Relevance** 列——每条文献与你**自己那篇论文**的相关度打分 | 条目右键 · `Paper Suite` | **需要**，用自己的 API |
+
+它原来是他三个独立插件（`collection-tags`、`litmap`、`relevance-column`），现在合成一个 `.xpi`。合并的原因很实际：三个插件都在同一个 Zotero 里注册列、抢同一个右键菜单，分开装要维护三份版本号和三次升级。
+
+## 安装
+
+1. 下载 `paper-suite-<版本>.xpi`
+2. Zotero → 工具 → 插件 → 齿轮 → **Install Add-on From File…**
+3. 重启 Zotero
+
+> 如果你的 Zotero 里还装着老的 `collection-tags` / `litmap` / `relevance-column`，**先禁用它们**。它们和新插件注册同一个列列名，同时启用会出现两列或报错。
+
+装完在条目列表里应该直接看到 `Category` 和 `Relevance` 两列。看不到就右键表头勾选。
+
+## Relevance：接你自己的 API
+
+插件包里**不含任何 API 地址、密钥或作者自己的论文**——那些都在你本机填。
+
+### 配置
+
+任意条目 → 右键 → `Paper Suite` → **`设置 API…`**，依次填四项：
+
+| 项 | 说明 | 例子 |
+| --- | --- | --- |
+| API 地址 | OpenAI 兼容接口的 base URL，**通常以 `/v1` 结尾** | `https://api.openai.com/v1`<br>`https://api.deepseek.com/v1`<br>`http://127.0.0.1:11434/v1`（Ollama） |
+| API Key | 只存本机 Zotero 偏好，不进插件包、不外传。留空 = 不修改 | `sk-…` |
+| 模型名 | 该接口支持的模型 id | `gpt-4o-mini`、`deepseek-chat`、`qwen2.5-72b-instruct` |
+| 我的论文（基准） | 你论文的标题 + 摘要 + 核心贡献，可长。每条文献都跟这段文字比较 | 见下 |
+
+「我的论文」这段是整个功能的锚点。写得越具体，分数越有意义——建议包含：研究对象、时空范围、方法、要回答的问题。
+
+### 打分
+
+选中若干文献（条目，不是附件）→ 右键 → `Paper Suite` → **`评分选中文献`**。
+
+- 逐条调用，有进度窗口
+- 分数 0–100，鼠标悬停分数气泡能看到模型给的理由
+- 结果存在 `<Zotero 数据目录>/paper-suite/relevance.json`
+- 换论文/换模型后可以 `清除相关度分数` 重跑
+
+每次调用的 token 费用由你自己的 key 承担。插件不做任何批量上传。
+
+### 状态与排错
+
+`Paper Suite` → `状态…` 会显示当前配置和已评分数，以及分数文件路径。
+
+API 报错会直接弹出可读提示（401 认证失败 / 404 地址不对 / 429 限流 / 5xx 服务端）。详细日志在 `<数据目录>/paper-suite/relevance.log`。
+
+## 数据与日志位置
+
+全部在 Zotero 数据目录下的 `paper-suite/`：
+
+```
+<Zotero 数据目录>/paper-suite/
+├── relevance.json      # 打分结果，可备份/可手改
+├── relevance.log
+├── collection-tags.log
+└── litmap.log
+```
+
+数据目录的查看方式：Zotero → 设置 → 高级 → 文件和文件夹 → 数据存储位置。
+
+## 兼容性
+
+- Zotero 7.0 – 10.x
+- Windows / macOS / Linux（`getPathSeparator` 之类都走 `nsIFile`，没有硬编码路径）
+
+## 已知限制
+
+- **Relevance 只看标题 + 摘要**。摘要缺失时会在 prompt 里标注，分数可信度下降。没有 PDF 全文解析——那需要另一套东西，并且会让每次打分贵一个数量级。
+- **文献地图的引用网络**只统计「两端都在库内」的配对，库外引用不可见，所以「度数」低估真实影响力。
+- **语义地图**是 TF-IDF 二维投影，是描述性布局，不是引用关系。
+- **地理分布**靠标题/笔记里的地名匹配，只写在正文里的研究区域会漏。
+- 分类（Category）是人工判断的产物，同一篇归方法还是归应用本身有弹性。
+
+## 开发
+
+```powershell
+# 源码在 src/，构建脚本把它们合并成一个 bootstrap.js 再打包
+./build.ps1
+```
+
+```
+paper-suite/
+├── src/
+│   ├── collection-tags.js   # Category 列
+│   ├── litmap.js            # 文献地图（含内嵌 HTML 模板）
+│   └── relevance.js         # API 打分
+├── build.ps1                # 合并 + 打包
+├── chrome/content/icons/
+└── tools/mock_api.py        # 本地 mock 接口，用来验证打分链路
+```
+
+**为什么要合并而不是直接拼**：三个模块各自独立写过，顶层共享 `PLUGIN_ID`、`LOG_PATH`、`log`、`registered`、`pollTimer` 这些名字。直接拼会 `Identifier 'X' has already been declared`，整个 bootstrap 静默失败、所有列一起消失。`build.ps1` 给每个模块套一层 IIFE，互相隔离；合并入口再逐个调 `startup`/`shutdown`，一个模块抛错不影响另外两个。
+
+**验证打分链路**（不需要真 key）：
+
+```powershell
+# 1. 起 mock 接口
+python tools/mock_api.py
+
+# 2. 把 prefs 指向它，或者在插件里把 API 地址填 http://127.0.0.1:8931/v1
+
+# 3. 在 <数据目录>/paper-suite/ 放一个 selftest.flag 空文件，重启 Zotero
+#    插件会对库里第一条文献打一次分，结果写进 relevance.log
+```
+
+## 踩过的坑（改代码前请读）
+
+1. **`OS.Path` / `PathUtils` 在插件 bootstrap 作用域里不一定可见**。用它们拼路径会 `ReferenceError`，被 try/catch 吞掉后表现为「日志和分数静默写不出来」，看起来像插件没启动。统一用 `Zotero.File.pathToFile()` + `nsIFile.append()`。
+2. **往 `profile/extensions/` 丢 xpi 不会自动安装**。Zotero 只认 `extensions.json` 里的条目；手改那个文件还可能触发重写，把别的插件条目丢掉。走「工具 → 插件」安装。
+3. **打包不要用 `Compress-Archive`**，它在 Windows 上写反斜杠做 zip 条目分隔符，`nsIZipReader.getEntry` 按正斜杠查，会找不到文件。`build.ps1` 手工 `CreateEntry` 并统一转正斜杠。
+4. **列标题必须是 ASCII**。非 ASCII 的 `label` 会被 Zotero 弄成乱码，用 `Relevance` / `Category`，单元格内容可以是中文。
+5. **`renderCell` 的 data 已经剥掉了排序键**。`dataProvider` 返回 `"<排序键>|<显示>|<载荷>"`，renderCell 收到的是 `"<显示>|<载荷>"`。
+6. **`const` 有 TDZ**：`renderCell` 里如果在声明之前用某个 `const`，整列渲染抛错变空白。
+
+## 版本
+
+- **2.0.0** — 三个插件合并；Relevance 改为调用户自己的 API（不再读作者本机 CSV）；所有路径改到数据目录。
+- 之前：`collection-tags` 23.3.2 / `litmap` 1.0.0 / `relevance-column` 1.0.1
