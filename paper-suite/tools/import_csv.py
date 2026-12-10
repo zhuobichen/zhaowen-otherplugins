@@ -1,15 +1,14 @@
 """Import a paper-relevance score CSV into Paper Suite's relevance.json.
 
-The old pipeline (the paper-relevance skill) wrote one row per item with a
-normalised score, a confidence and a gate decision. Paper Suite stores a smaller
-shape: score + a human-readable reason. This maps one to the other so an
-existing library of scores does not have to be recomputed.
+Those CSVs were produced by the old paper-relevance skill, which called the Jev
+Score primitive: every row already carries a probability-weighted score, a
+confidence derived from the same distribution, the gate decision, and the frozen
+rubric fingerprint. All of that is preserved here rather than flattened into a
+single number, so imported rows stay comparable with newly scored ones and the
+column can still show `c0.64` / 「待定」 exactly as before.
 
 Usage:
-    python import_csv.py <scores.csv> [--data-dir <zotero data dir>]
-
-Writes <data dir>/paper-suite/relevance.json, merging with what is already
-there (CSV rows win).
+    python import_csv.py <scores.csv> [--data-dir <zotero data dir>] [--dry-run]
 """
 from __future__ import annotations
 
@@ -22,7 +21,6 @@ import time
 
 
 def default_data_dir() -> str:
-    """Best-effort Zotero data directory for this user."""
     candidates = [
         os.path.join(os.environ.get("USERPROFILE", ""), "Zotero"),
         os.path.join(os.path.expanduser("~"), "Zotero"),
@@ -31,6 +29,13 @@ def default_data_dir() -> str:
         if c and os.path.isdir(c) and os.path.exists(os.path.join(c, "zotero.sqlite")):
             return c
     return candidates[0] if candidates else ""
+
+
+def as_float(value: str):
+    try:
+        return float((value or "").strip())
+    except ValueError:
+        return None
 
 
 def main(argv: list[str]) -> int:
@@ -64,37 +69,36 @@ def main(argv: list[str]) -> int:
     with open(args.csv_path, encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             key = (row.get("key") or "").strip()
-            raw = (row.get("score_normalized") or "").strip()
-            if not key or not raw:
-                skipped += 1
-                continue
-            try:
-                score = float(raw)
-            except ValueError:
+            norm = as_float(row.get("score_normalized"))
+            if not key or norm is None:
                 skipped += 1
                 continue
 
-            conf = (row.get("confidence") or "").strip()
             decision = (row.get("decision") or "").strip()
-            cited = (row.get("already_cited") or "").strip().lower() == "true"
-            rubric = (row.get("rubric_id") or "").strip()
+            conf = as_float(row.get("confidence"))
             mode = (row.get("mode") or "").strip()
+            cited = (row.get("already_cited") or "").strip().lower() == "true"
 
-            bits = []
-            if decision:
-                bits.append(f"判定 {decision}")
-            if conf:
-                bits.append(f"置信度 {conf}")
-            if cited:
-                bits.append("已在正文引用")
+            notes = []
             if mode:
-                bits.append(f"来源 {mode}")
-            reason = "；".join(bits) or "由旧版 paper-relevance 导入"
+                notes.append(f"来源 {mode}")
+            if cited:
+                notes.append("已在正文引用")
 
             store["scores"][key] = {
-                "score": round(score),
-                "reason": reason,
-                "model": f"paper-relevance/{rubric or 'legacy'}",
+                "score": round(norm, 1),
+                "scoreRaw": as_float(row.get("score_raw")),
+                "confidence": conf,
+                "decision": decision,
+                "reason": "；".join(notes),
+                "model": (row.get("model") or "").strip(),
+                # These rows came from the Jev Score primitive, so they must be
+                # labelled as such — otherwise the column would present them as
+                # comparable to a direct-chat integer.
+                "backend": "jev",
+                "rubricId": (row.get("rubric_id") or "").strip(),
+                "rubricVersion": as_float(row.get("rubric_version")),
+                "rubricSha": (row.get("rubric_sha256") or "").strip(),
                 "ts": now,
                 "importedFrom": os.path.basename(args.csv_path),
             }

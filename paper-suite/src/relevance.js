@@ -57,6 +57,36 @@ var PS_PREF = "extensions.paper-suite.";
 var PS_DEFAULT_BASE = "https://api.openai.com/v1";
 var PS_DEFAULT_MODEL = "gpt-4o-mini";
 var PS_DEFAULT_TIMEOUT = 90;
+var PS_DEFAULT_JEV_BASE = "https://api.302ai.cn/typesafeai/v1";
+var PS_DEFAULT_JEV_MODEL = "jev-latest";
+var PS_DEFAULT_JEV_GATE = 0.5;
+
+/*
+ * Ordered rubric for the Jev Score primitive. Position IS the value: level 0
+ * scores 0, level 4 scores 4, and the normalised score is 100 * raw / (n-1).
+ *
+ * Two rules kept from the original paper-relevance skill:
+ *   - the criteria text is frozen here and hashed into every stored row, so a
+ *     score can always be traced back to the exact rubric that produced it;
+ *   - confidence is a GATE derived from the same probability distribution, not
+ *     a multiplier. score * confidence is double-counting and is not done.
+ *
+ * Deliberately domain-neutral: the old rubric hard-coded "美国 CONUS 臭氧", which
+ * makes it meaningless for anyone else installing this plugin. The domain comes
+ * from the user's own baseline text instead.
+ */
+var PS_RUBRIC = {
+  id: "rel-5lvl-generic-v1",
+  version: 1,
+  criteria: [
+    "0-无关:与基准论文的研究对象、区域或方法无交集",
+    "1-边缘:同学科大领域但问题或对象不同,最多作一句背景",
+    "2-一般:主题相关但区域、指标或数据不同,可作背景引用",
+    "3-重要:同一研究问题或同类方法,结论被基准论文明确比较或对照,应引用",
+    "4-核心:同问题同区域同指标,基准论文必须直接比较或引用"
+  ]
+};
+
 
 function prefGet(name, fallback) {
   try {
@@ -74,12 +104,25 @@ function prefSet(name, value) {
 
 function readConfig() {
   return {
+    // "jev" = TypeSafe System One decision model (default), "direct" = ask a
+    // chat model for a bare integer. Only jev yields confidence + a gate.
+    backend: String(prefGet("backend", "jev")).trim(),
     baseURL: String(prefGet("api.baseURL", PS_DEFAULT_BASE)).trim(),
     key: String(prefGet("api.key", "")).trim(),
     model: String(prefGet("api.model", PS_DEFAULT_MODEL)).trim(),
     timeout: Number(prefGet("api.timeout", PS_DEFAULT_TIMEOUT)) || PS_DEFAULT_TIMEOUT,
     baseline: String(prefGet("baseline", "")).trim(),
+    jevBaseURL: String(prefGet("jev.baseURL", PS_DEFAULT_JEV_BASE)).trim(),
+    jevKey: String(prefGet("jev.key", "")).trim(),
+    jevModel: String(prefGet("jev.model", PS_DEFAULT_JEV_MODEL)).trim(),
+    jevGate: Number(prefGet("jev.gate", PS_DEFAULT_JEV_GATE))
   };
+}
+
+/** True when the active backend has the credentials it needs. */
+function psBackendReady(cfg) {
+  if (cfg.backend === "direct") return !!cfg.key;
+  return !!cfg.jevKey;
 }
 
 /* ------------------------------------------------------------ score store */
@@ -201,7 +244,151 @@ function httpErrorHint(e) {
   return "请求失败：" + (e && e.message ? e.message : String(e)) + (status ? " (HTTP " + status + ")" : "") + tail;
 }
 
-async function requestScore(cfg, item) {
+/* ------------------------------------------------ Jev Score primitive ---- */
+
+/** Level label list, position = value. */
+function jevCriteria() {
+  return PS_RUBRIC.criteria;
+}
+
+/**
+ * Validate the Score answer the way the official field guide demands, and fail
+ * loudly rather than silently accepting a malformed distribution:
+ *   - type must be "score"
+ *   - score must be a number inside [0, n-1]
+ *   - probabilities must be keyed "0".."n-1", each in [0,1], summing to ~1
+ *   - the returned score must agree with the expectation of that distribution
+ *     (the service has some jaggedness, so a 0.15 tolerance)
+ */
+function jevCheckScore(ans, criteria) {
+  var n = criteria.length;
+  if (!ans || typeof ans !== "object") throw new Error("Jev 返回里没有 relevance 答案");
+
+  if (ans.type !== "score") {
+    throw new Error("期望 type=score，实际 " + ans.type);
+  }
+  var score = Number(ans.score);
+  if (typeof ans.score === "boolean" || !isFinite(score)) {
+    throw new Error("score 不是数值：" + ans.score);
+  }
+  if (score < 0 || score > n - 1) {
+    throw new Error("score=" + score + " 超出 [0," + (n - 1) + "]");
+  }
+
+  var probs = ans.probabilities;
+  if (!probs || typeof probs !== "object") {
+    throw new Error("Score 答案里没有 probabilities");
+  }
+  var expected = [];
+  for (var i = 0; i < n; i++) expected.push(String(i));
+  var keys = Object.keys(probs);
+  var missing = expected.filter(function (k) { return keys.indexOf(k) < 0; });
+  var extra = keys.filter(function (k) { return expected.indexOf(k) < 0; });
+  if (missing.length || extra.length) {
+    throw new Error("probabilities 键不匹配（缺 " + JSON.stringify(missing) +
+      "，多 " + JSON.stringify(extra) + "）");
+  }
+  var sum = 0, expect = 0;
+  for (var k = 0; k < expected.length; k++) {
+    var key = expected[k];
+    var v = probs[key];
+    if (typeof v === "boolean" || typeof v !== "number" || v < 0 || v > 1) {
+      throw new Error("概率 " + key + "=" + v + " 不在 [0,1]");
+    }
+    sum += v;
+    expect += Number(key) * v;
+  }
+  if (Math.abs(sum - 1) > 0.05) {
+    throw new Error("概率和异常：" + sum.toFixed(4));
+  }
+  if (Math.abs(expect - score) > 0.15) {
+    throw new Error("score=" + score + " 与概率期望 " + expect.toFixed(3) + " 不一致");
+  }
+  return { score: score, expect: expect, probabilities: probs, confidence: Number(ans.confidence) || 0 };
+}
+
+function buildJevState(baseline, item) {
+  var title = "", abs = "";
+  try { title = item.getField("title") || ""; } catch (e) {}
+  try { abs = item.getField("abstractNote") || ""; } catch (e) {}
+  return [
+    "基准论文（本文）：",
+    clip(baseline, 4000),
+    "",
+    "候选文献《" + (title || "未命名") + "》：",
+    abs ? clip(abs, 2000) : "(无摘要，仅凭标题判断，请在理由中说明)"
+  ].join("\n");
+}
+
+/**
+ * Call the Jev System One endpoint. Contract:
+ *   POST {host}/systemone
+ *   {"model","state","questions":{"relevance":{"type":"score","criteria":[...]}}}
+ *   -> {"model","answers":{"relevance":{...}},"usage"}
+ */
+async function requestScoreJev(cfg, item) {
+  var url = cfg.jevBaseURL.replace(/\/+$/, "") + "/systemone";
+  var payload = {
+    model: cfg.jevModel,
+    state: buildJevState(cfg.baseline, item),
+    questions: {
+      relevance: { type: "score", criteria: jevCriteria() }
+    }
+  };
+
+  var res;
+  try {
+    res = await Zotero.HTTP.request("POST", url, {
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + cfg.jevKey
+      },
+      body: JSON.stringify(payload),
+      timeout: Math.max(cfg.timeout, 180) * 1000,
+      responseType: "text"
+    });
+  } catch (e) {
+    throw new Error("Jev 调用失败：" + httpErrorHint(e) +
+      "\n（地址要指到 /v1，例如 https://api.302ai.cn/typesafeai/v1）");
+  }
+
+  var body;
+  try { body = JSON.parse(res.responseText); } catch (e) {
+    throw new Error("Jev 返回的不是 JSON：" + clip(res.responseText, 200));
+  }
+  var answers = body.answers || {};
+  var ans = answers.relevance;
+  var checked = jevCheckScore(ans, jevCriteria());
+
+  var maxLevel = jevCriteria().length - 1;
+  // Normalise in code, never ask the model to do the arithmetic.
+  var normalized = 100 * checked.score / maxLevel;
+  var gate = isFinite(cfg.jevGate) ? cfg.jevGate : PS_DEFAULT_JEV_GATE;
+  var gated = checked.confidence < gate;   // gate, not a multiplier
+
+  var dist = [];
+  for (var i = 0; i <= maxLevel; i++) {
+    dist.push(i + ":" + Number(checked.probabilities[String(i)] || 0).toFixed(2));
+  }
+
+  return {
+    score: Math.round(normalized * 10) / 10,
+    scoreRaw: Math.round(checked.score * 1000) / 1000,
+    confidence: Math.round(checked.confidence * 100) / 100,
+    decision: gated ? "待定" : "采信",
+    reason: "概率分布 " + dist.join(" ") + "；期望 " + checked.score.toFixed(2) +
+      "/" + maxLevel + " → " + normalized.toFixed(1) + "/100",
+    model: body.model || cfg.jevModel,
+    backend: "jev",
+    rubricId: PS_RUBRIC.id,
+    rubricVersion: PS_RUBRIC.version,
+    rubricSha: psHash(jevCriteria().join("\u0001"))
+  };
+}
+
+/* --------------------------------------------------- direct chat backend ---- */
+
+async function requestScoreDirect(cfg, item) {
   var url = cfg.baseURL.replace(/\/+$/, "") + "/chat/completions";
   var payload = {
     model: cfg.model,
@@ -254,7 +441,24 @@ async function requestScore(cfg, item) {
   if (!msg) {
     throw new Error("响应里没有 choices[0].message.content：" + clip(text, 240));
   }
-  return parseScoreResponse(msg);
+  var parsed = parseScoreResponse(msg);
+  return {
+    score: parsed.score,
+    scoreRaw: parsed.score,
+    confidence: null,          // a bare integer carries no distribution
+    decision: "",
+    reason: parsed.reason,
+    model: cfg.model,
+    backend: "direct",
+    rubricId: "",
+    rubricVersion: 0,
+    rubricSha: ""
+  };
+}
+
+async function requestScore(cfg, item) {
+  if (cfg.backend === "direct") return await requestScoreDirect(cfg, item);
+  return await requestScoreJev(cfg, item);
 }
 
 /* ------------------------------------------------------------------- menu */
@@ -316,45 +520,127 @@ async function configureAPI() {
     return String(r.value).trim();
   };
 
-  var base = step("API 地址",
-    "OpenAI 兼容接口的 base URL（通常以 /v1 结尾）。\n例如 https://api.openai.com/v1 或 https://api.deepseek.com/v1",
-    cfg.baseURL);
-  if (base === null) return;
-  if (!base) { psAlert("Paper Suite", "base URL 不能为空。"); return; }
+  // 1) backend -------------------------------------------------------------
+  var choice = step("打分方式",
+    "1 = 决策模型（TypeSafe Jev Score 原语）\n" +
+    "    模型只给 5 个档位的概率，分数由代码算概率加权期望，同时得到 confidence；\n" +
+    "    confidence 没过门槛的分数标「待定」。这是可复现、可追溯的做法。\n\n" +
+    "2 = 直接问模型（OpenAI 兼容接口）\n" +
+    "    模型直接给一个 0-100 的整数，没有概率分布、没有 confidence。\n" +
+    "    任何中转站都能用，但分数之间不可严格比较。\n\n" +
+    "当前：" + (cfg.backend === "direct" ? "2 直接问模型" : "1 决策模型") + "　输入 1 或 2，留空保持不变",
+    cfg.backend === "direct" ? "2" : "1");
+  if (choice === null) return;
+  if (choice === "1") cfg.backend = "jev";
+  else if (choice === "2") cfg.backend = "direct";
+  else if (choice && choice !== "1" && choice !== "2") {
+    psAlert("Paper Suite", "只能填 1 或 2。");
+    return;
+  }
 
-  var key = step("API Key",
-    "只保存在本机 Zotero 偏好设置里，不会写进插件包，也不会上传到别处。\n留空则不修改（当前" + (cfg.key ? "已设置" : "未设置") + "）。",
-    "", true);
-  if (key === null) return;
-  var finalKey = key || cfg.key;
+  if (cfg.backend === "jev") {
+    var jBase = step("Jev 地址",
+      "TypeSafe System One 的 host（不含 /systemone）。\n" +
+      "官方 api.typesafe.ai 在国内容易连不上，通常走中转，例如：\n" +
+      "https://api.302ai.cn/typesafeai/v1",
+      cfg.jevBaseURL);
+    if (jBase === null) return;
+    if (!jBase) { psAlert("Paper Suite", "Jev 地址不能为空。"); return; }
 
-  var model = step("模型名", "要调用的模型，例如 gpt-4o-mini、deepseek-chat、qwen2.5-72b-instruct。",
-    cfg.model);
-  if (model === null) return;
+    var jKey = step("Jev Key",
+      "只存本机。留空则不修改（当前" + (cfg.jevKey ? "已设置" : "未设置") + "）。",
+      "", true);
+    if (jKey === null) return;
 
+    var jModel = step("Jev 模型名", "通常就是 jev-latest。", cfg.jevModel);
+    if (jModel === null) return;
+
+    var jGate = step("confidence 门槛",
+      "低于这个值的分数标「待定」。官方说法：confidence 是 gate，不是乘数，\n" +
+      "所以它只用来决定这个分数可不可采信，不参与分数本身的计算。\n默认 0.5。",
+      String(cfg.jevGate));
+    if (jGate === null) return;
+    var gateNum = parseFloat(jGate);
+    if (!isFinite(gateNum) || gateNum < 0 || gateNum > 1) {
+      psAlert("Paper Suite", "门槛要在 0–1 之间。");
+      return;
+    }
+    prefSet("jev.baseURL", jBase);
+    if (jKey) prefSet("jev.key", jKey);
+    prefSet("jev.model", jModel);
+    prefSet("jev.gate", gateNum);
+  } else {
+    var base = step("API 地址",
+      "OpenAI 兼容接口的 base URL（通常以 /v1 结尾）。\n例如 https://api.openai.com/v1 或 https://api.deepseek.com/v1",
+      cfg.baseURL);
+    if (base === null) return;
+    if (!base) { psAlert("Paper Suite", "base URL 不能为空。"); return; }
+
+    var key = step("API Key",
+      "只保存在本机 Zotero 偏好设置里，不会写进插件包，也不会上传到别处。\n留空则不修改（当前" + (cfg.key ? "已设置" : "未设置") + "）。",
+      "", true);
+    if (key === null) return;
+
+    var model = step("模型名", "要调用的模型，例如 gpt-4o-mini、deepseek-chat、qwen2.5-72b-instruct。",
+      cfg.model);
+    if (model === null) return;
+
+    prefSet("api.baseURL", base);
+    if (key) prefSet("api.key", key);
+    prefSet("api.model", model);
+  }
+
+  // 2) baseline ------------------------------------------------------------
   var baseline = step("我的论文（基准）",
     "把你自己论文的标题 + 摘要 + 核心贡献粘进来（可长）。\n每条文献都会跟这段文字比较。",
     cfg.baseline);
   if (baseline === null) return;
 
-  prefSet("api.baseURL", base);
-  prefSet("api.key", finalKey);
-  prefSet("api.model", model);
+  prefSet("backend", cfg.backend);
   prefSet("baseline", baseline);
-  rcLog("config updated: base=" + base + " model=" + model + " baselineLen=" + baseline.length);
-  psAlert("Paper Suite", "已保存。\n\n地址：" + base + "\n模型：" + model +
-    "\n基准论文：" + baseline.length + " 字\n\n现在可以右键条目 → 评分。");
+  rcLog("config updated: backend=" + cfg.backend + " baselineLen=" + baseline.length);
+  showStatus();
 }
 
 function showStatus() {
   var cfg = readConfig();
   var n = PS_STORE ? Object.keys(PS_STORE.scores).length : 0;
+  var backendLine;
+  if (cfg.backend === "direct") {
+    backendLine = "打分方式：2 直接问模型（无 confidence，分数间不可严格比较）\n" +
+      "  API 地址：" + (cfg.baseURL || "（未设置）") + "\n" +
+      "  模型：" + (cfg.model || "（未设置）") + "\n" +
+      "  Key：" + (cfg.key ? "已设置（" + cfg.key.length + " 字符）" : "（未设置）");
+  } else {
+    backendLine = "打分方式：1 决策模型 Jev Score 原语\n" +
+      "  Jev 地址：" + (cfg.jevBaseURL || "（未设置）") + "\n" +
+      "  模型：" + (cfg.jevModel || "（未设置）") + "\n" +
+      "  Key：" + (cfg.jevKey ? "已设置（" + cfg.jevKey.length + " 字符）" : "（未设置）") + "\n" +
+      "  confidence 门槛：" + cfg.jevGate;
+  }
+
+  // Count how the stored rows were produced, so a mixed library is obvious.
+  var byJev = 0, byDirect = 0, unknown = 0, gatedN = 0;
+  if (PS_STORE) {
+    var keys = Object.keys(PS_STORE.scores);
+    for (var i = 0; i < keys.length; i++) {
+      var r = PS_STORE.scores[keys[i]];
+      if (r.backend === "jev") byJev++;
+      else if (r.backend === "direct") byDirect++;
+      else unknown++;
+      if ((r.decision || "").indexOf("待定") >= 0) gatedN++;
+    }
+  }
+
   psAlert("Paper Suite 状态",
-    "API 地址：" + (cfg.baseURL || "（未设置）") +
-    "\n模型：" + (cfg.model || "（未设置）") +
-    "\nAPI Key：" + (cfg.key ? "已设置（" + cfg.key.length + " 字符）" : "（未设置）") +
-    "\n基准论文：" + (cfg.baseline ? cfg.baseline.length + " 字" : "（未设置）") +
-    "\n已评分条目：" + n +
+    backendLine +
+    "\n\n基准论文：" + (cfg.baseline ? cfg.baseline.length + " 字" : "（未设置）") +
+    "\n\n已评分：" + n + " 条" +
+    "\n  其中 Jev： " + byJev +
+    "\n  其中直问：" + byDirect +
+    "\n  来源未标注（旧导入）：" + unknown +
+    "\n  判定为「待定」：" + gatedN +
+    "\n\nrubric：" + PS_RUBRIC.id + "（" + PS_RUBRIC.criteria.length + " 级，已冻结）" +
     "\n\n分数文件：\n" + storePath());
 }
 
@@ -459,11 +745,11 @@ function psCurrentViewItems() {
  */
 async function psRunScoring(win, list, scopeLabel) {
   var cfg = readConfig();
-  if (!cfg.key) {
-    psAlert("Paper Suite", "还没有填 API Key。\n\n先右键任意条目 → Paper Suite → 设置 API。");
+  if (!psBackendReady(cfg)) {
+    psAlert("Paper Suite", "还没有配置打分后端。\n\n先右键任意条目 → Paper Suite → 设置 API。");
     await configureAPI();
     cfg = readConfig();
-    if (!cfg.key) return;
+    if (!psBackendReady(cfg)) return;
   }
   if (!cfg.baseline) {
     psAlert("Paper Suite", "还没有填「我的论文（基准）」。\n\n先右键任意条目 → Paper Suite → 设置 API，把摘要粘进去。");
@@ -511,8 +797,15 @@ async function psRunScoring(win, list, scopeLabel) {
       var r = await requestScore(cfg, it);
       PS_STORE.scores[it.key] = {
         score: r.score,
+        scoreRaw: r.scoreRaw,
+        confidence: r.confidence,
+        decision: r.decision,
         reason: r.reason,
-        model: cfg.model,
+        model: r.model,
+        backend: r.backend,
+        rubricId: r.rubricId,
+        rubricVersion: r.rubricVersion,
+        rubricSha: r.rubricSha,
         ts: Date.now(),
         baselineHash: hash
       };
@@ -666,8 +959,15 @@ var psRegistered = false;
 var psPollTimer = null;
 
 function psCellParts(data) {
-  var parts = String(data || "").split("|");
-  return { score: parts[0] || "", reason: parts.length > 1 ? parts.slice(1).join("|") : "" };
+  // renderCell receives everything after the sort key: score|conf|decision|backend|reason
+  var p = String(data || "").split("|");
+  return {
+    score: p[0] || "",
+    conf: p[1] || "",
+    decision: p[2] || "",
+    backend: p[3] || "",
+    reason: p.length > 4 ? p.slice(4).join("|") : ""
+  };
 }
 
 function psDataProvider(item) {
@@ -677,11 +977,15 @@ function psDataProvider(item) {
     if (!row) return "";
     var score = Number(row.score);
     if (!isFinite(score)) return "";
-    // Column contract: "<sortKey>|<display>|<payload>". Zotero strips the sort
-    // key before calling renderCell, so renderCell sees "<display>|<payload>".
-    // encodeURIComponent keeps "|" out of the payload.
+    var conf = (row.confidence === null || row.confidence === undefined)
+      ? "" : Number(row.confidence).toFixed(2);
+    var decision = row.decision || "";
+    var backend = row.backend || "";
     var reason = encodeURIComponent(String(row.reason || ""));
-    return String(Math.round(score)).padStart(3, "0") + "|" + String(Math.round(score)) + "|" + reason;
+    // Column contract: "<sortKey>|<display>|<payload>". Zotero strips the sort
+    // key before calling renderCell. encodeURIComponent keeps "|" out of reason.
+    return String(Math.round(score)).padStart(3, "0") + "|" + String(Math.round(score)) +
+      "|" + conf + "|" + decision + "|" + backend + "|" + reason;
   } catch (e) {
     return "";
   }
@@ -691,16 +995,21 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   var document = doc || Zotero.getMainWindow().document;
   var cell = document.createElement("span");
   cell.className = "cell";
-  cell.style.cssText = "display:inline-flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;";
+  cell.style.cssText = "display:inline-flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;" +
+    "position:relative;";
   if (!data) return cell;
 
   var parts = psCellParts(data);
-  var scoreText = parts.score;
   var reasonText = "";
   try { reasonText = decodeURIComponent(parts.reason || ""); } catch (e) { reasonText = ""; }
 
-  var n = parseFloat(scoreText);
+  var n = parseFloat(parts.score);
   if (!isFinite(n)) n = 0;
+
+  // 待定 = the Jev confidence gate did not pass, so the number is not
+  // trustworthy. Dashed border says that without hiding the value.
+  var gated = (parts.decision || "").indexOf("待定") >= 0;
+
   var bg = "#EEF2F6", ink = "#334155", edge = "#CBD5E1";
   if (n >= 60) { bg = "#E7F5EC"; ink = "#166534"; edge = "#86EFAC"; }
   else if (n >= 40) { bg = "#FFF4DC"; ink = "#92400E"; edge = "#FCD34D"; }
@@ -711,12 +1020,36 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
     "display:inline-block", "padding:1px 6px", "border-radius:9px",
     "font-size:0.82em", "line-height:15px", "font-weight:600",
     "color:" + ink, "background:" + bg,
-    "border:1px solid " + edge, "white-space:nowrap"
+    "border:1px " + (gated ? "dashed" : "solid") + " " + edge, "white-space:nowrap"
   ].join(";");
-  pill.title = reasonText
-    ? "与本文的相关度 " + Math.round(n) + "/100\n" + reasonText
-    : "与本文的相关度 " + Math.round(n) + "/100";
+
+  var lines = ["与本文的相关度 " + Math.round(n) + "/100"];
+  if (parts.conf) lines.push("confidence " + parts.conf + "（gate，不乘进分数）");
+  if (gated) lines.push("待定：置信度没过门槛，此分数不可采信");
+  if (parts.backend === "jev") lines.push("来源：Jev Score 原语（概率加权期望）");
+  else if (parts.backend === "direct") lines.push("来源：直接问模型（无概率分布，不可与 Jev 分数直接比较）");
+  if (reasonText) lines.push(reasonText);
+  pill.title = lines.join("\n");
   cell.appendChild(pill);
+
+  if (parts.conf) {
+    var c = document.createElement("span");
+    c.textContent = "c" + parts.conf;
+    c.style.cssText = "font-size:0.72em;color:#94A3B8;";
+    c.title = "confidence（只作门槛，不乘进分数）";
+    cell.appendChild(c);
+  }
+
+  // Corner mark distinguishing the two backends at a glance: Jev scores carry
+  // a distribution, direct ones do not, and mixing them silently would be
+  // exactly the kind of false precision this column exists to avoid.
+  if (parts.backend === "direct") {
+    var d = document.createElement("span");
+    d.textContent = "d";
+    d.style.cssText = "position:absolute;right:0;top:0;font-size:0.55em;line-height:1;" +
+      "color:#94A3B8;pointer-events:none;";
+    cell.appendChild(d);
+  }
   return cell;
 }
 
@@ -817,7 +1150,7 @@ async function psMaybeSelfTest() {
           " alreadyDone=" + done);
 
     var cfg = readConfig();
-    if (!cfg.key) { rcLog("SELFTEST skipped live call: no API key"); return; }
+    if (!psBackendReady(cfg)) { rcLog("SELFTEST skipped live call: backend not configured"); return; }
 
     var s = new Zotero.Search();
     s.libraryID = Zotero.Libraries.userLibraryID;
