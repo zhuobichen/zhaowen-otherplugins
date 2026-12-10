@@ -146,14 +146,32 @@ async function ensureStoreDir() {
 async function loadStore() {
   if (PS_STORE) return PS_STORE;
   PS_STORE = { version: 1, scores: {} };
+  var path = storePath();
   try {
-    var text = await Zotero.File.getContentsAsync(storePath());
+    var text = await Zotero.File.getContentsAsync(path);
+    rcLog("store file read: " + (text ? text.length : 0) + " chars from " + path);
     var j = JSON.parse(text);
     if (j && typeof j === "object" && j.scores) PS_STORE = j;
+    else rcLog("store JSON has no .scores key");
   } catch (e) {
-    /* first run: no file yet */
+    // On first run the file simply does not exist. Anything else is a real
+    // problem that would otherwise show up as "the column is empty".
+    rcLog("store load FAILED: " + e + " (path=" + path + ")");
   }
+  rcLog("store ready: " + Object.keys(PS_STORE.scores).length + " rows");
   return PS_STORE;
+}
+
+/** Force a re-read from disk (used by the menu item after a manual edit). */
+async function psReloadStore() {
+  PS_STORE = null;
+  await loadStore();
+  try {
+    var tree = Zotero.getActiveZoteroPane().itemsView;
+    if (tree && typeof tree.refresh === "function") tree.refresh();
+  } catch (e) {}
+  psAlert("Paper Suite", "已重新读取分数文件。\n\n" +
+    Object.keys(PS_STORE.scores).length + " 条\n" + storePath());
 }
 
 async function saveStore() {
@@ -909,13 +927,14 @@ function psInstallMenu(win) {
         "批量评分当前列表（跳过已处理）", "paper-suite-item",
         function () { return psBatchScore(win); });
       var miClear = psMakeMenuItem(doc, "清除相关度分数", "paper-suite-item", clearScores);
+      var miReload = psMakeMenuItem(doc, "重新读取分数文件", "paper-suite-item", psReloadStore);
       var miConfig = psMakeMenuItem(doc, "设置 API…", "paper-suite-item", configureAPI);
       var miStatus = psMakeMenuItem(doc, "状态…", "paper-suite-item", showStatus);
 
       var anchor = popup.querySelector(
         "menuitem[id^='zotero-menuitem-add-note'], menuitem.zotero-menuitem-attach-note");
       var ref = anchor && anchor.parentNode === popup ? anchor.nextSibling : null;
-      var nodes = [sep, miScore, miBatch, miClear, miConfig, miStatus];
+      var nodes = [sep, miScore, miBatch, miClear, miReload, miConfig, miStatus];
       for (var k = 0; k < nodes.length; k++) {
         if (ref) popup.insertBefore(nodes[k], ref);
         else popup.appendChild(nodes[k]);
@@ -1097,14 +1116,37 @@ function psRevealColumn() {
     var win = Zotero.getMainWindow();
     var tree = win && win.ZoteroPane ? win.ZoteroPane.itemsView : null;
     var prefs = tree && tree._columnPrefs;
-    if (!prefs) return;
-    var k = Object.keys(prefs).filter(function (x) {
-      return x.indexOf("relevanceScore") >= 0;
-    })[0];
-    if (!k) { rcLog("reveal: no column pref yet"); return; }
-    if (!prefs[k].hidden) { rcLog("reveal: already visible"); return; }
-    prefs[k].hidden = false;
-    prefs[k].width = 90;
+    if (!prefs) { rcLog("reveal: no _columnPrefs"); return; }
+
+    // Find OUR column definition first. A freshly registered column has no
+    // entry in _columnPrefs at all — the pref is only created when the user
+    // ticks it in the header picker — so looking up prefs alone finds nothing
+    // and the column stays hidden forever. The definition in _columns is the
+    // reliable source of the internal key.
+    var cols = tree._columns || [];
+    var ours = [];
+    for (var i = 0; i < cols.length; i++) {
+      var dk = String(cols[i] && cols[i].dataKey || "");
+      if (dk.indexOf("paper-suite") >= 0 && dk.indexOf("relevanceScore") >= 0) {
+        ours.push(cols[i]);
+      }
+    }
+    rcLog("reveal: columns total=" + cols.length + " ours=" +
+          JSON.stringify(ours.map(function (c) { return c.dataKey; })));
+    if (!ours.length) { rcLog("reveal: column not in tree yet"); return; }
+
+    var key = ours[0].dataKey;
+    var pref = prefs[key];
+    if (pref && !pref.hidden) { rcLog("reveal: already visible (" + key + ")"); return; }
+
+    // Create or un-hide the pref, then persist it the way Zotero itself would.
+    if (!pref) {
+      pref = { dataKey: key, width: 90, hidden: false, ordinal: cols.length };
+      prefs[key] = pref;
+    } else {
+      pref.hidden = false;
+      if (!pref.width) pref.width = 90;
+    }
     try {
       if (typeof tree._writeColumnPrefsToFile === "function") tree._writeColumnPrefsToFile();
     } catch (e) { rcLog("reveal write failed: " + e); }
@@ -1114,7 +1156,7 @@ function psRevealColumn() {
     try {
       if (typeof tree.refresh === "function") tree.refresh();
     } catch (e) {}
-    rcLog("reveal: column shown");
+    rcLog("reveal: column shown (" + key + ")");
   } catch (e) {
     rcLog("reveal failed: " + e);
   }
@@ -1148,6 +1190,23 @@ async function psMaybeSelfTest() {
     }
     rcLog("SELFTEST view items=" + viewItems.length + " scoredRows=" + scored +
           " alreadyDone=" + done);
+
+    // Exercise the exact cell pipeline for one real item: dataProvider output,
+    // then renderCell on the part Zotero would hand it (leading sort key
+    // stripped). A blank column with 404 rows loaded is only diagnosable here.
+    if (viewItems.length) {
+      try {
+        var sample = viewItems[0];
+        var dv = psDataProvider(sample);
+        rcLog("SELFTEST dataProvider(" + sample.key + ")=[" + dv + "]");
+        var stripped = String(dv).split("|").slice(1).join("|");
+        var cell = psRenderCell(0, stripped, {}, false, Zotero.getMainWindow().document);
+        rcLog("SELFTEST renderCell children=" + cell.childNodes.length +
+              " text=" + JSON.stringify(cell.textContent));
+      } catch (e) {
+        rcLog("SELFTEST cell pipeline FAILED: " + e + "\n" + (e && e.stack));
+      }
+    }
 
     var cfg = readConfig();
     if (!psBackendReady(cfg)) { rcLog("SELFTEST skipped live call: backend not configured"); return; }
