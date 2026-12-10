@@ -90,6 +90,9 @@ def main(argv: list[str]) -> int:
                 "scoreRaw": as_float(row.get("score_raw")),
                 "confidence": conf,
                 "decision": decision,
+                # `cited` stays a real field rather than prose: the cell draws a
+                # "Cite" badge from it, and prose is the wrong thing to parse.
+                "cited": cited,
                 "reason": "；".join(notes),
                 "model": (row.get("model") or "").strip(),
                 # These rows came from the Jev Score primitive, so they must be

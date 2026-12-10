@@ -978,14 +978,16 @@ var psRegistered = false;
 var psPollTimer = null;
 
 function psCellParts(data) {
-  // renderCell receives everything after the sort key: score|conf|decision|backend|reason
+  // renderCell receives everything after the sort key:
+  //   score|conf|decision|backend|cited|reason
   var p = String(data || "").split("|");
   return {
     score: p[0] || "",
     conf: p[1] || "",
     decision: p[2] || "",
     backend: p[3] || "",
-    reason: p.length > 4 ? p.slice(4).join("|") : ""
+    cited: p[4] || "",
+    reason: p.length > 5 ? p.slice(5).join("|") : ""
   };
 }
 
@@ -1000,11 +1002,12 @@ function psDataProvider(item) {
       ? "" : Number(row.confidence).toFixed(2);
     var decision = row.decision || "";
     var backend = row.backend || "";
+    var cited = row.cited ? "1" : "0";
     var reason = encodeURIComponent(String(row.reason || ""));
     // Column contract: "<sortKey>|<display>|<payload>". Zotero strips the sort
     // key before calling renderCell. encodeURIComponent keeps "|" out of reason.
     return String(Math.round(score)).padStart(3, "0") + "|" + String(Math.round(score)) +
-      "|" + conf + "|" + decision + "|" + backend + "|" + reason;
+      "|" + conf + "|" + decision + "|" + backend + "|" + cited + "|" + reason;
   } catch (e) {
     return "";
   }
@@ -1015,7 +1018,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   var cell = document.createElement("span");
   cell.className = "cell";
   cell.style.cssText = "display:inline-flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;" +
-    "position:relative;";
+    "position:relative;padding-right:0;";
   if (!data) return cell;
 
   var parts = psCellParts(data);
@@ -1028,6 +1031,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   // 待定 = the Jev confidence gate did not pass, so the number is not
   // trustworthy. Dashed border says that without hiding the value.
   var gated = (parts.decision || "").indexOf("待定") >= 0;
+  var isCited = parts.cited === "1";
 
   var bg = "#EEF2F6", ink = "#334155", edge = "#CBD5E1";
   if (n >= 60) { bg = "#E7F5EC"; ink = "#166534"; edge = "#86EFAC"; }
@@ -1045,6 +1049,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   var lines = ["与本文的相关度 " + Math.round(n) + "/100"];
   if (parts.conf) lines.push("confidence " + parts.conf + "（gate，不乘进分数）");
   if (gated) lines.push("待定：置信度没过门槛，此分数不可采信");
+  if (isCited) lines.push("已引用：该文献出现在本文参考文献中");
   if (parts.backend === "jev") lines.push("来源：Jev Score 原语（概率加权期望）");
   else if (parts.backend === "direct") lines.push("来源：直接问模型（无概率分布，不可与 Jev 分数直接比较）");
   if (reasonText) lines.push(reasonText);
@@ -1059,9 +1064,26 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
     cell.appendChild(c);
   }
 
-  // Corner mark distinguishing the two backends at a glance: Jev scores carry
-  // a distribution, direct ones do not, and mixing them silently would be
-  // exactly the kind of false precision this column exists to avoid.
+  // 紧跟分数的徽标：`Cite` 只在已引用时出现，右侧常驻一颗小红星。
+  // 红星是图例——这列的数字是「相对我那篇论文」的相关度，不是文献间的互相关；
+  // 只要这一行有分数就画。用 align-self:flex-end 贴到底部，窝在分数右下角。
+  var badge = document.createElement("span");
+  badge.style.cssText = "display:inline-flex;align-items:baseline;gap:1px;line-height:1;" +
+    "align-self:flex-end;margin-left:-1px;margin-bottom:0;pointer-events:none;";
+  if (isCited) {
+    var ct = document.createElement("span");
+    ct.textContent = "Cite";
+    ct.style.cssText = "font-size:0.58em;font-weight:700;letter-spacing:0.02em;color:#DC2626;";
+    badge.appendChild(ct);
+  }
+  var star = document.createElement("span");
+  star.textContent = "\u2605";
+  star.style.cssText = "font-size:0.58em;color:#DC2626;";
+  badge.appendChild(star);
+  cell.appendChild(badge);
+
+  // `d` corner mark: a direct-chat score has no distribution behind it and must
+  // not be read as comparable to a Jev score.
   if (parts.backend === "direct") {
     var d = document.createElement("span");
     d.textContent = "d";
@@ -1196,7 +1218,12 @@ async function psMaybeSelfTest() {
     // stripped). A blank column with 404 rows loaded is only diagnosable here.
     if (viewItems.length) {
       try {
+        // Prefer an already-cited row so the Cite badge is exercised too.
         var sample = viewItems[0];
+        for (var si = 0; si < viewItems.length; si++) {
+          var r0 = PS_STORE.scores[viewItems[si].key];
+          if (r0 && r0.cited) { sample = viewItems[si]; break; }
+        }
         var dv = psDataProvider(sample);
         rcLog("SELFTEST dataProvider(" + sample.key + ")=[" + dv + "]");
         var stripped = String(dv).split("|").slice(1).join("|");
