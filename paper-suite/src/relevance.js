@@ -479,6 +479,293 @@ async function requestScore(cfg, item) {
   return await requestScoreJev(cfg, item);
 }
 
+/* ------------------------------------------- manuscript import (Cite) ---- */
+
+/*
+ * "Is this item cited by my paper?" is a FACT, not a judgement call: either the
+ * manuscript's reference list contains it or it does not. So this is done with
+ * string matching, not by asking a model:
+ *   - DOIs are extracted and normalised, then matched exactly;
+ *   - titles are normalised (lowercase, punctuation to spaces) and matched by
+ *     a 40-character prefix appearing in the reference text.
+ * Running it twice on the same manuscript gives the same answer, costs nothing,
+ * and the report says exactly what was matched and what was not.
+ */
+
+function psNormDoi(s) {
+  return String(s || "").toLowerCase()
+    .replace(/^https?:\/\/(dx\.)?doi\.org\//, "")
+    .replace(/^doi:\s*/, "")
+    .replace(/[.,;:)\]]+$/, "")
+    .trim();
+}
+
+function psNormTitle(s) {
+  return String(s || "").toLowerCase()
+    .replace(/[^0-9a-z\u4e00-\u9fff]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+var PS_DOI_RE = /10\.\d{4,9}\/[-._;()/:a-z0-9]+/gi;
+
+function psExtractDois(text) {
+  var out = {};
+  var m;
+  PS_DOI_RE.lastIndex = 0;
+  while ((m = PS_DOI_RE.exec(text)) !== null) {
+    var d = psNormDoi(m[0]);
+    if (d) out[d] = true;
+  }
+  return out;
+}
+
+/** Everything after a References / 参考文献 heading, else the whole tail. */
+function psReferenceBlock(text) {
+  var lines = String(text || "").split(/\r?\n/);
+  var start = -1;
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i].trim();
+    if (/^(#{1,4}\s*)?(references|reference list|bibliography|参考文献|引用文献|文献列表)\s*[:：]?$/i.test(l)) {
+      start = i + 1;
+      break;
+    }
+  }
+  if (start < 0) {
+    // No heading: use the last 40% of the document. Reference lists live at the
+    // end, and this keeps a long body from inflating false positives.
+    start = Math.floor(lines.length * 0.6);
+  }
+  return lines.slice(start).join("\n");
+}
+
+/** Title + abstract, for the baseline box. */
+function psExtractBaseline(text) {
+  var src = String(text || "");
+  var lines = src.split(/\r?\n/);
+
+  var title = "";
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i].trim();
+    var mt = l.match(/^#\s+(.+)$/) || l.match(/\\title\{([^}]+)\}/);
+    if (mt) { title = mt[1].trim(); break; }
+  }
+
+  var abs = "";
+  var absStart = -1;
+  for (var j = 0; j < lines.length; j++) {
+    var t = lines[j].trim();
+    if (/^(#{1,4}\s*)?(摘要|abstract)\s*[:：]?$/i.test(t)) { absStart = j + 1; break; }
+  }
+  if (absStart >= 0) {
+    var buf = [];
+    for (var k = absStart; k < lines.length && k < absStart + 40; k++) {
+      var line = lines[k].trim();
+      if (/^#{1,4}\s/.test(line)) break;
+      if (line) buf.push(line);
+      else if (buf.length) break;
+    }
+    abs = buf.join(" ");
+  }
+  if (!abs) {
+    // Fall back to the first substantial paragraph after the title.
+    for (var q = 0; q < lines.length; q++) {
+      var s = lines[q].trim();
+      if (s && !/^#/.test(s) && s.length > 120 && !/^(关键词|keywords?)/i.test(s)) {
+        abs = s;
+        break;
+      }
+    }
+  }
+  return { title: title, abstract: abs };
+}
+
+/** doi -> key, normalisedTitlePrefix -> key, for every regular item. */
+async function psBuildLibraryIndex() {
+  // Zotero.Items.getAll() returned nothing here, so go through a search: it
+  // hits the database, returns ids, and those load reliably.
+  var items = [];
+  try {
+    var s = new Zotero.Search();
+    s.libraryID = Zotero.Libraries.userLibraryID;
+    s.addCondition("itemType", "isNot", "attachment");
+    var ids = await s.search();
+    if (ids && ids.length) items = Zotero.Items.get(ids);
+    rcLog("index: libraryID=" + Zotero.Libraries.userLibraryID +
+          " ids=" + (ids ? ids.length : 0) + " items=" + items.length);
+  } catch (e) {
+    rcLog("index: search failed: " + e);
+    try { items = Zotero.Items.getAll(Zotero.Libraries.userLibraryID); } catch (e2) {}
+  }
+  var byDoi = {}, byTitle = {}, all = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    try {
+      if (!it.isRegularItem()) continue;
+    } catch (e) { continue; }
+    all.push(it);
+    var doi = "";
+    try { doi = psNormDoi(it.getField("DOI") || ""); } catch (e) {}
+    if (doi) byDoi[doi] = it.key;
+    var title = "";
+    try { title = psNormTitle(it.getField("title") || ""); } catch (e) {}
+    // Longest usable prefix, capped at 60. 40 was too short in practice: a paper
+    // titled "Statistical and machine learning methods for evaluating trends in
+    // air quality…" matched a *different* reference whose title starts "A
+    // comparison of statistical and machine learning methods for creating…".
+    // 60 characters separate them; shorter titles are matched in full.
+    var prefixLen = Math.min(60, title.length);
+    if (prefixLen >= 12) {
+      var pre = title.slice(0, prefixLen);
+      if (!byTitle[pre]) byTitle[pre] = it.key;
+    }
+  }
+  return { byDoi: byDoi, byTitle: byTitle, items: all, count: all.length };
+}
+
+/**
+ * Match the manuscript against the library.
+ * Returns {cited:[key], byDoi:[], byTitle:[], matched:{}}
+ */
+async function psMatchManuscript(text) {
+  var refs = psReferenceBlock(text);
+  var normRefs = psNormTitle(refs);
+  var dois = psExtractDois(refs);
+  var index = await psBuildLibraryIndex();
+
+  var matched = {};
+  var viaDoi = [];
+  var viaTitle = [];
+
+  var dk = Object.keys(dois);
+  for (var i = 0; i < dk.length; i++) {
+    var key = index.byDoi[dk[i]];
+    if (key && !matched[key]) { matched[key] = "doi"; viaDoi.push(key); }
+  }
+
+  var tk = Object.keys(index.byTitle);
+  for (var j = 0; j < tk.length; j++) {
+    var pre = tk[j];
+    if (pre.length < 12) continue;
+    if (normRefs.indexOf(pre) < 0) continue;
+    var k2 = index.byTitle[pre];
+    if (k2 && !matched[k2]) { matched[k2] = "title"; viaTitle.push(k2); }
+  }
+
+  return {
+    cited: Object.keys(matched),
+    matched: matched,
+    viaDoi: viaDoi,
+    viaTitle: viaTitle,
+    doiCount: dk.length,
+    libraryCount: index.count
+  };
+}
+
+/** Pick a manuscript file, read it, and apply the result. */
+async function psImportManuscript(win, forcedPath) {
+  var path = forcedPath;
+
+  if (!path) {
+    try {
+      var fp = new Zotero.FilePicker();
+      fp.init(win, "选择你的论文稿件（.md / .txt / .tex / .bib）", Ci.nsIFilePicker.modeOpen);
+      try { fp.appendFilters(Ci.nsIFilePicker.filterText); } catch (e) {}
+      try { fp.appendFilters(Ci.nsIFilePicker.filterAll); } catch (e) {}
+      var shown = fp.show();
+      if (shown && typeof shown.then === "function") shown = await shown;
+      if (!shown) return;
+      var f = fp.file || fp.getFile();
+      path = f ? f.path : "";
+    } catch (e) {
+      // The picker API has changed across Zotero versions; rather than dead-end
+      // the feature, fall back to typing the path.
+      rcLog("file picker failed: " + e);
+      var typed = psPrompt(win, "Paper Suite · 导入稿件",
+        "文件选择器不可用（" + e + "）。\n\n请直接粘贴稿件文件的完整路径（.md / .txt / .tex / .bib）：",
+        "", false);
+      if (!typed.ok) return;
+      path = String(typed.value).trim();
+    }
+  }
+  if (!path) return;
+
+  var text;
+  try {
+    text = await Zotero.File.getContentsAsync(path);
+  } catch (e) {
+    psAlert("Paper Suite", "读不了这个文件：" + path + "\n" + e);
+    return;
+  }
+  if (!text || text.length < 200) {
+    psAlert("Paper Suite", "文件内容太少（" + (text ? text.length : 0) + " 字符），不像一份稿件。");
+    return;
+  }
+
+  await loadStore();
+  var res = await psMatchManuscript(text);
+  rcLog("manuscript: " + path + " chars=" + text.length +
+        " refsDoi=" + res.doiCount + " library=" + res.libraryCount +
+        " matched=" + res.cited.length +
+        " (doi=" + res.viaDoi.length + " title=" + res.viaTitle.length + ")");
+
+  // Apply: mark cited, keep every other field untouched.
+  var marked = 0, notScored = 0;
+  for (var i = 0; i < res.cited.length; i++) {
+    var key = res.cited[i];
+    var row = PS_STORE.scores[key];
+    if (!row) {
+      // Keep the flag even when the item has no score yet: the user may import
+      // the manuscript before scoring, and the Cite badge should still appear.
+      PS_STORE.scores[key] = { cited: true, ts: Date.now() };
+      notScored++;
+      marked++;
+      continue;
+    }
+    if (!row.cited) { row.cited = true; marked++; }
+  }
+  await saveStore();
+  try {
+    var tree = Zotero.getActiveZoteroPane().itemsView;
+    if (tree && typeof tree.refresh === "function") tree.refresh();
+  } catch (e) {}
+
+  // Baseline: only offer to replace when it is empty, or the user agrees.
+  var cfg = readConfig();
+  var extracted = psExtractBaseline(text);
+  var baseMsg = "";
+  if (extracted.title || extracted.abstract) {
+    var candidate = ("标题：" + (extracted.title || "（未识别）") + "\n\n" +
+      "摘要：" + (extracted.abstract || "（未识别）")).trim();
+    var replace = !cfg.baseline;
+    if (cfg.baseline) {
+      replace = Services.prompt.confirm(win, "Paper Suite · 基准论文",
+        "检测到你已经有基准论文（" + cfg.baseline.length + " 字）。\n\n" +
+        "是否用这份稿件里识别出的标题 + 摘要（" + candidate.length + " 字）替换？\n" +
+        "选「取消」则保留原来的。");
+    }
+    if (replace) {
+      prefSet("baseline", candidate);
+      baseMsg = "\n\n已更新基准论文：" + candidate.length + " 字";
+    } else {
+      baseMsg = "\n\n基准论文保持原样（" + cfg.baseline.length + " 字）";
+    }
+  }
+
+  var msg = "稿件：" + path + "\n\n" +
+    "识别到 DOI：" + res.doiCount + " 个\n" +
+    "库里条目：" + res.libraryCount + " 条\n" +
+    "匹配到：" + res.cited.length + " 条（DOI " + res.viaDoi.length +
+    " / 标题 " + res.viaTitle.length + "）\n" +
+    "本次新标记 Cite：" + marked + " 条";
+  if (notScored) {
+    msg += "\n\n其中 " + notScored + " 条还没有相关度分数，暂不显示。\n" +
+      "给它们打分后，Cite 会自动出现（标记已经存好了）。";
+  }
+  msg += baseMsg;
+  psAlert("Paper Suite · 导入稿件", msg);
+}
+
 /* ------------------------------------------------------------------- menu */
 
 var psMenuState = { window: null, installed: false, popup: null, onShowing: null, onHidden: null };
@@ -926,6 +1213,9 @@ function psInstallMenu(win) {
       var miBatch = psMakeMenuItem(doc,
         "批量评分当前列表（跳过已处理）", "paper-suite-item",
         function () { return psBatchScore(win); });
+      var miManuscript = psMakeMenuItem(doc,
+        "导入我的论文（标记 Cite）", "paper-suite-item",
+        function () { return psImportManuscript(win); });
       var miClear = psMakeMenuItem(doc, "清除相关度分数", "paper-suite-item", clearScores);
       var miReload = psMakeMenuItem(doc, "重新读取分数文件", "paper-suite-item", psReloadStore);
       var miConfig = psMakeMenuItem(doc, "设置 API…", "paper-suite-item", configureAPI);
@@ -934,7 +1224,7 @@ function psInstallMenu(win) {
       var anchor = popup.querySelector(
         "menuitem[id^='zotero-menuitem-add-note'], menuitem.zotero-menuitem-attach-note");
       var ref = anchor && anchor.parentNode === popup ? anchor.nextSibling : null;
-      var nodes = [sep, miScore, miBatch, miClear, miReload, miConfig, miStatus];
+      var nodes = [sep, miScore, miBatch, miManuscript, miClear, miReload, miConfig, miStatus];
       for (var k = 0; k < nodes.length; k++) {
         if (ref) popup.insertBefore(nodes[k], ref);
         else popup.appendChild(nodes[k]);
@@ -1000,18 +1290,21 @@ function psDataProvider(item) {
     if (!item || !item.key || !PS_STORE) return "";
     var row = PS_STORE.scores[item.key];
     if (!row) return "";
-    var score = Number(row.score);
-    if (!isFinite(score)) return "";
+    // A row may carry only `cited` (manuscript imported before scoring). Show
+    // the Cite badge in that case instead of hiding the row: being cited is a
+    // fact that does not depend on having a relevance score yet.
+    var hasScore = row.score !== null && row.score !== undefined && isFinite(Number(row.score));
+    if (!hasScore && !row.cited) return "";
     var conf = (row.confidence === null || row.confidence === undefined)
       ? "" : Number(row.confidence).toFixed(2);
     var decision = row.decision || "";
     var backend = row.backend || "";
     var cited = row.cited ? "1" : "0";
     var reason = encodeURIComponent(String(row.reason || ""));
-    // Column contract: "<sortKey>|<display>|<payload>". Zotero strips the sort
-    // key before calling renderCell. encodeURIComponent keeps "|" out of reason.
-    return String(Math.round(score)).padStart(3, "0") + "|" + String(Math.round(score)) +
-      "|" + conf + "|" + decision + "|" + backend + "|" + cited + "|" + reason;
+    var sortKey = hasScore ? String(Math.round(Number(row.score))).padStart(3, "0") : "999";
+    var display = hasScore ? String(Math.round(Number(row.score))) : "";
+    return sortKey + "|" + display + "|" + conf + "|" + decision + "|" + backend +
+      "|" + cited + "|" + reason;
   } catch (e) {
     return "";
   }
@@ -1033,8 +1326,8 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   var reasonText = "";
   try { reasonText = decodeURIComponent(parts.reason || ""); } catch (e) { reasonText = ""; }
 
-  var n = parseFloat(parts.score);
-  if (!isFinite(n)) n = 0;
+  var hasScore = String(parts.score || "").trim() !== "" && isFinite(parseFloat(parts.score));
+  var n = hasScore ? parseFloat(parts.score) : 0;
 
   // 待定 = the Jev confidence gate did not pass, so the number is not
   // trustworthy. Dashed border says that without hiding the value.
@@ -1046,7 +1339,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   else if (n >= 40) { bg = "#FFF4DC"; ink = "#92400E"; edge = "#FCD34D"; }
 
   var pill = document.createElement("span");
-  pill.textContent = String(Math.round(n));
+  pill.textContent = hasScore ? String(Math.round(n)) : "";
   pill.style.cssText = [
     "display:inline-block", "padding:1px 6px", "border-radius:9px",
     "font-size:0.82em", "line-height:15px", "font-weight:600",
@@ -1062,7 +1355,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   else if (parts.backend === "direct") lines.push("来源：直接问模型（无概率分布，不可与 Jev 分数直接比较）");
   if (reasonText) lines.push(reasonText);
   pill.title = lines.join("\n");
-  cell.appendChild(pill);
+  if (hasScore) cell.appendChild(pill);
 
   if (parts.conf) {
     var c = document.createElement("span");
@@ -1243,6 +1536,33 @@ async function psMaybeSelfTest() {
       } catch (e) {
         rcLog("SELFTEST cell pipeline FAILED: " + e + "\n" + (e && e.stack));
       }
+    }
+
+    // Manuscript matching can be checked offline: put a path in manuscript.flag
+    // and the parse+match result is logged without touching the store.
+    try {
+      var mf = psFileIn("manuscript.flag");
+      if (mf && mf.exists()) {
+        var mp = String(Zotero.File.getContents(mf) || "").trim();
+        try { mf.remove(false); } catch (e0) {}
+        if (mp) {
+          var mtext = await Zotero.File.getContentsAsync(mp);
+          var mres = await psMatchManuscript(mtext);
+          rcLog("SELFTEST manuscript=" + mp + " chars=" + mtext.length +
+                " refsDoi=" + mres.doiCount + " library=" + mres.libraryCount +
+                " matched=" + mres.cited.length +
+                " doi=" + mres.viaDoi.length + " title=" + mres.viaTitle.length);
+          rcLog("SELFTEST manuscript keys=" + JSON.stringify(mres.cited.slice(0, 60)));
+          var existing = 0;
+          for (var mi = 0; mi < mres.cited.length; mi++) {
+            var mr = PS_STORE.scores[mres.cited[mi]];
+            if (mr && mr.cited) existing++;
+          }
+          rcLog("SELFTEST manuscript already-flagged=" + existing);
+        }
+      }
+    } catch (me) {
+      rcLog("SELFTEST manuscript FAILED: " + me + "\n" + (me && me.stack));
     }
 
     var cfg = readConfig();
