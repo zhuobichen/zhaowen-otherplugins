@@ -402,7 +402,62 @@ function psEndProgress(message) {
   psProgress = null;
 }
 
-async function scoreSelection(win) {
+/**
+ * Has this item already been scored against the CURRENT baseline?
+ *
+ * Imported rows (and rows from before baselineHash existed) carry no hash. They
+ * are treated as done on purpose: re-scoring them would silently re-spend the
+ * user's tokens on work they already paid for. Only a row that records a
+ * DIFFERENT baseline hash is considered stale, because that is the case where
+ * the old number really does not answer the current question.
+ */
+function psIsDone(row, hash) {
+  if (!row) return false;
+  if (!row.baselineHash) return true;
+  if (!hash) return true;
+  return row.baselineHash === hash;
+}
+
+function psRegularOnly(list) {
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    try {
+      var it = list[i];
+      if (it && typeof it.isRegularItem === "function" && it.isRegularItem()) out.push(it);
+    } catch (e) {}
+  }
+  return out;
+}
+
+/** Every regular item currently shown in the item tree (collection, search, …). */
+function psCurrentViewItems() {
+  var pane = Zotero.getActiveZoteroPane();
+  var list = [];
+  try {
+    var view = pane && pane.itemsView;
+    if (view && typeof view.getSortedItems === "function") {
+      var res = view.getSortedItems();
+      list = Array.isArray(res) ? res : (res && res.items) || [];
+    }
+  } catch (e) { rcLog("getSortedItems failed: " + e); }
+
+  if (!list.length) {
+    try {
+      var coll = pane.getSelectedCollection();
+      if (coll) list = coll.getChildItems();
+    } catch (e) {}
+  }
+  if (!list.length) {
+    try { list = Zotero.Items.getAll(Zotero.Libraries.userLibraryID); } catch (e) {}
+  }
+  return psRegularOnly(list);
+}
+
+/**
+ * Core loop. Never re-scores an item that psIsDone() accepts, saves every few
+ * items so an interrupted run is resumable instead of starting over.
+ */
+async function psRunScoring(win, list, scopeLabel) {
   var cfg = readConfig();
   if (!cfg.key) {
     psAlert("Paper Suite", "还没有填 API Key。\n\n先右键任意条目 → Paper Suite → 设置 API。");
@@ -415,21 +470,43 @@ async function scoreSelection(win) {
     return;
   }
 
-  var items = psRegularSelection();
-  if (!items.length) {
-    psAlert("Paper Suite", "先在中间列表里选中若干篇文献（条目，不是附件）。");
+  await loadStore();
+  var hash = psHash(cfg.baseline);
+
+  var todo = [], skipped = 0, stale = 0;
+  for (var i = 0; i < list.length; i++) {
+    var row = PS_STORE.scores[list[i].key];
+    if (psIsDone(row, hash)) {
+      skipped++;
+      if (row && row.baselineHash && row.baselineHash !== hash) stale++;
+    } else {
+      todo.push(list[i]);
+    }
+  }
+
+  if (!todo.length) {
+    psAlert("Paper Suite",
+      scopeLabel + "共 " + list.length + " 篇，全部已处理，无需重复调用接口。\n\n" +
+      "想重算的话：先「清除相关度分数」再跑。");
     return;
   }
 
-  await loadStore();
-  psStartProgress(items.length);
+  var eta = Math.ceil((todo.length * (cfg.timeout > 30 ? 4 : 3)) / 60);
+  var msg = scopeLabel + "共 " + list.length + " 篇。\n\n" +
+    "已处理、将跳过：" + skipped + " 篇\n" +
+    "本次需要调用：" + todo.length + " 篇\n" +
+    (stale ? "（其中 " + stale + " 篇基准论文已变，会重算）\n" : "") +
+    "\n预计 5–" + Math.max(eta * 2, 6) + " 分钟，费用由你自己的 API Key 承担。\n\n开始？";
+  if (!Services.prompt.confirm(win, "Paper Suite · 批量评分", msg)) return;
 
+  psStartProgress(todo.length);
   var ok = 0, fail = 0, firstError = "";
-  for (var i = 0; i < items.length; i++) {
-    var it = items[i];
+
+  for (var j = 0; j < todo.length; j++) {
+    var it = todo[j];
     var title = "";
     try { title = it.getField("title") || it.key; } catch (e) { title = it.key; }
-    psSetProgress(i, items.length, (i + 1) + "/" + items.length + "  " + clip(title, 60));
+    psSetProgress(j, todo.length, (j + 1) + "/" + todo.length + "  " + clip(title, 60));
     try {
       var r = await requestScore(cfg, it);
       PS_STORE.scores[it.key] = {
@@ -437,13 +514,18 @@ async function scoreSelection(win) {
         reason: r.reason,
         model: cfg.model,
         ts: Date.now(),
-        baselineHash: psHash(cfg.baseline)
+        baselineHash: hash
       };
       ok++;
     } catch (e) {
       fail++;
       if (!firstError) firstError = title + " → " + (e && e.message ? e.message : e);
       rcLog("score failed for " + it.key + ": " + e);
+    }
+    // Persist every few items: a crashed or closed Zotero then resumes from
+    // here instead of paying for the same items again.
+    if ((j + 1) % 5 === 0 || j === todo.length - 1) {
+      await saveStore();
     }
     // Be a good citizen: small gap between calls so 429s are rarer.
     await Zotero.Promise.delay(120);
@@ -455,10 +537,29 @@ async function scoreSelection(win) {
     if (tree && typeof tree.refresh === "function") tree.refresh();
   } catch (e) {}
 
-  psEndProgress("完成：成功 " + ok + " 篇，失败 " + fail + " 篇");
+  psEndProgress("完成：成功 " + ok + " 篇，失败 " + fail + " 篇，跳过 " + skipped + " 篇");
   if (fail) {
-    psAlert("Paper Suite", "有 " + fail + " 篇失败。\n\n第一条错误：\n" + firstError);
+    psAlert("Paper Suite", "有 " + fail + " 篇失败。\n\n第一条错误：\n" + firstError +
+      "\n\n已成功的 " + ok + " 篇已保存，再跑一次只会重试失败的那些。");
   }
+}
+
+async function scoreSelection(win) {
+  var items = psRegularSelection();
+  if (!items.length) {
+    psAlert("Paper Suite", "先在中间列表里选中若干篇文献（条目，不是附件）。");
+    return;
+  }
+  await psRunScoring(win, items, "选中 ");
+}
+
+async function psBatchScore(win) {
+  var items = psCurrentViewItems();
+  if (!items.length) {
+    psAlert("Paper Suite", "当前列表里没有可评分的条目。");
+    return;
+  }
+  await psRunScoring(win, items, "当前列表 ");
 }
 
 function psHash(text) {
@@ -511,6 +612,9 @@ function psInstallMenu(win) {
       var miScore = psMakeMenuItem(doc,
         "评分选中文献（" + regular.length + " 篇）", "paper-suite-item",
         function () { return scoreSelection(win); });
+      var miBatch = psMakeMenuItem(doc,
+        "批量评分当前列表（跳过已处理）", "paper-suite-item",
+        function () { return psBatchScore(win); });
       var miClear = psMakeMenuItem(doc, "清除相关度分数", "paper-suite-item", clearScores);
       var miConfig = psMakeMenuItem(doc, "设置 API…", "paper-suite-item", configureAPI);
       var miStatus = psMakeMenuItem(doc, "状态…", "paper-suite-item", showStatus);
@@ -518,7 +622,7 @@ function psInstallMenu(win) {
       var anchor = popup.querySelector(
         "menuitem[id^='zotero-menuitem-add-note'], menuitem.zotero-menuitem-attach-note");
       var ref = anchor && anchor.parentNode === popup ? anchor.nextSibling : null;
-      var nodes = [sep, miScore, miClear, miConfig, miStatus];
+      var nodes = [sep, miScore, miBatch, miClear, miConfig, miStatus];
       for (var k = 0; k < nodes.length; k++) {
         if (ref) popup.insertBefore(nodes[k], ref);
         else popup.appendChild(nodes[k]);
@@ -700,13 +804,27 @@ async function psMaybeSelfTest() {
 
   rcLog("SELFTEST start");
   try {
+    // Offline checks first: these exercise the APIs that are easy to get wrong
+    // (current-view enumeration, store bookkeeping) without spending tokens.
+    var viewItems = psCurrentViewItems();
+    var scored = PS_STORE ? Object.keys(PS_STORE.scores).length : 0;
+    var hash = psHash(readConfig().baseline);
+    var done = 0;
+    for (var vi = 0; vi < viewItems.length; vi++) {
+      if (psIsDone(PS_STORE.scores[viewItems[vi].key], hash)) done++;
+    }
+    rcLog("SELFTEST view items=" + viewItems.length + " scoredRows=" + scored +
+          " alreadyDone=" + done);
+
+    var cfg = readConfig();
+    if (!cfg.key) { rcLog("SELFTEST skipped live call: no API key"); return; }
+
     var s = new Zotero.Search();
     s.libraryID = Zotero.Libraries.userLibraryID;
     s.addCondition("itemType", "isNot", "attachment");
     var ids = await s.search();
     if (!ids || !ids.length) { rcLog("SELFTEST no items in library"); return; }
     var item = Zotero.Items.get(ids[0]);
-    var cfg = readConfig();
     rcLog("SELFTEST cfg base=" + cfg.baseURL + " model=" + cfg.model +
           " keyLen=" + cfg.key.length + " baselineLen=" + cfg.baseline.length);
     var t0 = Date.now();
