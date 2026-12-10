@@ -68,6 +68,18 @@ API 报错会直接弹出可读提示（401 认证失败 / 404 地址不对 / 42
 
 数据目录的查看方式：Zotero → 设置 → 高级 → 文件和文件夹 → 数据存储位置。
 
+## 迁移旧的 paper-relevance 分数
+
+如果你之前用 `paper-relevance` skill 跑过一批分数（形如 `scores_*.csv`），不必重算：
+
+```powershell
+python tools/import_csv.py <scores.csv> --data-dir "<Zotero 数据目录>"
+```
+
+它把 `score_normalized` / `confidence` / `decision` / `already_cited` 压成一条
+reason 写进 `relevance.json`，和已有记录按 item key 合并（CSV 优先）。`--dry-run`
+可以只看会导入多少条。
+
 ## 兼容性
 
 - Zotero 7.0 – 10.x
