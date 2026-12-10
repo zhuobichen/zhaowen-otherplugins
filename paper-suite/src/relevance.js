@@ -978,16 +978,20 @@ var psRegistered = false;
 var psPollTimer = null;
 
 function psCellParts(data) {
-  // renderCell receives everything after the sort key:
-  //   score|conf|decision|backend|cited|reason
+  // Zotero hands renderCell the FULL provider string, including the sort key as
+  // segment 0 — it does not strip it. Parsing from index 0 shifted every field
+  // by one: conf picked up the score (rendering "c89"), decision picked up the
+  // confidence, and cited picked up the backend (so "Cite" never appeared).
+  //   [0] sortKey  [1] score  [2] conf  [3] decision  [4] backend  [5] cited  [6..] reason
   var p = String(data || "").split("|");
   return {
-    score: p[0] || "",
-    conf: p[1] || "",
-    decision: p[2] || "",
-    backend: p[3] || "",
-    cited: p[4] || "",
-    reason: p.length > 5 ? p.slice(5).join("|") : ""
+    sortKey: p[0] || "",
+    score: p[1] || "",
+    conf: p[2] || "",
+    decision: p[3] || "",
+    backend: p[4] || "",
+    cited: p[5] || "",
+    reason: p.length > 6 ? p.slice(6).join("|") : ""
   };
 }
 
@@ -1017,8 +1021,12 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   var document = doc || Zotero.getMainWindow().document;
   var cell = document.createElement("span");
   cell.className = "cell";
-  cell.style.cssText = "display:inline-flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;" +
-    "position:relative;padding-right:0;";
+  // display:flex (not inline-flex) + explicit flex:0 0 auto on every child, so
+  // Zotero stretching the cell to the column width cannot push the badge away
+  // from the score. With inline-flex the leftover space ended up between "c0.64"
+  // and the star, i.e. the star floated at the far right of a wide column.
+  cell.style.cssText = "display:flex;align-items:center;justify-content:flex-start;gap:4px;" +
+    "white-space:nowrap;overflow:hidden;position:relative;";
   if (!data) return cell;
 
   var parts = psCellParts(data);
@@ -1043,7 +1051,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
     "display:inline-block", "padding:1px 6px", "border-radius:9px",
     "font-size:0.82em", "line-height:15px", "font-weight:600",
     "color:" + ink, "background:" + bg,
-    "border:1px " + (gated ? "dashed" : "solid") + " " + edge, "white-space:nowrap"
+    "flex:0 0 auto", "border:1px " + (gated ? "dashed" : "solid") + " " + edge, "white-space:nowrap"
   ].join(";");
 
   var lines = ["与本文的相关度 " + Math.round(n) + "/100"];
@@ -1059,7 +1067,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   if (parts.conf) {
     var c = document.createElement("span");
     c.textContent = "c" + parts.conf;
-    c.style.cssText = "font-size:0.72em;color:#94A3B8;";
+    c.style.cssText = "font-size:0.72em;color:#94A3B8;flex:0 0 auto;";
     c.title = "confidence（只作门槛，不乘进分数）";
     cell.appendChild(c);
   }
@@ -1069,7 +1077,7 @@ function psRenderCell(index, data, column, isFirstColumn, doc) {
   // 只要这一行有分数就画。用 align-self:flex-end 贴到底部，窝在分数右下角。
   var badge = document.createElement("span");
   badge.style.cssText = "display:inline-flex;align-items:baseline;gap:1px;line-height:1;" +
-    "align-self:flex-end;margin-left:-1px;margin-bottom:0;pointer-events:none;";
+    "align-self:flex-end;flex:0 0 auto;margin-left:-1px;margin-bottom:0;pointer-events:none;";
   if (isCited) {
     var ct = document.createElement("span");
     ct.textContent = "Cite";
@@ -1226,8 +1234,10 @@ async function psMaybeSelfTest() {
         }
         var dv = psDataProvider(sample);
         rcLog("SELFTEST dataProvider(" + sample.key + ")=[" + dv + "]");
-        var stripped = String(dv).split("|").slice(1).join("|");
-        var cell = psRenderCell(0, stripped, {}, false, Zotero.getMainWindow().document);
+        // Pass the provider string verbatim. Earlier this test stripped the
+        // sort key, which is NOT what Zotero does — the harness agreed with my
+        // wrong assumption and hid a one-field offset in every cell.
+        var cell = psRenderCell(0, dv, {}, false, Zotero.getMainWindow().document);
         rcLog("SELFTEST renderCell children=" + cell.childNodes.length +
               " text=" + JSON.stringify(cell.textContent));
       } catch (e) {
