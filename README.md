@@ -51,7 +51,9 @@ Zotero 的自定义列 API 没有 comparator，树是按 `dataProvider` 返回�
 
 ## 安装
 
-1. 下载 [`dist/collection-tags-23.3.0.xpi`](dist/collection-tags-23.3.0.xpi)
+建议先用下方构建命令从源码重新打包。已有 23.3.x 安装包内的图标路径使用 Windows 分隔符，部分环境可能无法读取。
+
+1. 下载 [`dist/collection-tags-23.3.2.xpi`](dist/collection-tags-23.3.2.xpi)
 2. Zotero → 工具 → 插件 → 右上角齿轮 → **Install Add-on From File...**
 3. 选择下载的 `.xpi`，重启 Zotero
 
@@ -74,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ## 另一个脚本：把集合同步成原生标签
 
 `sync_collections_to_tags.py` 是独立于插件的工具，给不想装插件、或想用 Zotero 原生标签
-筛选功能的情况用。它把集合归属写成 `分类/方法/统计地统计` 形式的标签：
+筛选功能的情况用。每个叶子集合只取末级名称生成标签，例如 `分类/统计地统计`。不同父集合下同名叶子会共用标签。
 
 ```powershell
 # 需要先关闭 Zotero（数据库独占锁）
@@ -82,7 +84,9 @@ python sync_collections_to_tags.py            # 只看差异
 python sync_collections_to_tags.py --apply    # 写入
 ```
 
-幂等、单向：只增删以 `分类/` 开头的标签，不碰用户自己的标签。
+`分类/` 是保留前缀，手动添加的同前缀标签也可能被移除。首次使用请先复制整个 Zotero 数据目录，在副本上验证。脚本直接修改 SQLite，不能保证 Zotero 云端同步或插件缓存随之更新。
+
+三个 Python 脚本依赖同目录的 `zotero_snapshot.py`，请一并保留。运行前核对各脚本顶部的本机目录和备份目录。预览通过 SQLite 只读连接建立临时快照。标签同步在写入前锁定并复核计划，每次有改动时先在 `BACKUP_DIR/tags-*/` 下保存经检查的 `zotero.sqlite`。该备份仅含数据库，不包含附件。若提示源库忙、进程检查失败或计划变化，请停止并排查。离线测试可运行 `python -m unittest test_zotero_scripts`。
 
 ## 另一个脚本：为每个分类子集生成索引笔记
 

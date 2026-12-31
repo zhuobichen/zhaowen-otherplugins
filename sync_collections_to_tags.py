@@ -7,7 +7,7 @@ column list, and hand-editing ``treePrefs.json`` does not help either. The
 native **Tags** column always renders, is filterable and sortable, and needs no
 add-on.
 
-Tag format: ``分类/方法/统计地统计`` -- one tag per leaf collection an item
+Tag format: ``分类/统计地统计`` -- one tag per leaf collection an item
 belongs to. The ``分类/`` prefix keeps these apart from ordinary topical tags
 and makes them findable with a single search.
 
@@ -25,39 +25,26 @@ Zotero must be closed: the database takes an exclusive lock while open.
 from __future__ import annotations
 
 import argparse
-import csv
 import os
-import shutil
+from pathlib import Path
+from zotero_snapshot import snapshot, verified_backup
 import sqlite3
 import subprocess
 import sys
-import time
 
 ZOTERO_DIR = r"E:\CodeProject\Zotero"
 DB = os.path.join(ZOTERO_DIR, "zotero.sqlite")
 BACKUP_DIR = r"E:\CodeProject\其余工程\_zotero_backup_tags_20261110"
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tag_snapshot")
-
 TAG_PREFIX = "分类"
 
 
-def zotero_running() -> bool:
+def zotero_running() -> bool | None:
     try:
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq zotero.exe"],
-                             capture_output=True, text=True, timeout=15).stdout
+                             capture_output=True, text=True, timeout=15, check=True).stdout
         return "zotero.exe" in out.lower()
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def snapshot() -> str:
-    """Copy the database plus its WAL so uncommitted rows are visible."""
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        source = DB + suffix
-        if os.path.exists(source):
-            shutil.copy2(source, os.path.join(CACHE_DIR, "zotero.sqlite" + suffix))
-    return os.path.join(CACHE_DIR, "zotero.sqlite")
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def build_plan(connection: sqlite3.Connection):
@@ -111,14 +98,17 @@ def main():
                         help="write even if Zotero appears to be running")
     args = parser.parse_args()
 
-    if zotero_running() and not args.force:
+    running = zotero_running()
+    if args.apply and running is None and not args.force:
+        print("ERROR: Could not check whether Zotero is running. No writes performed.")
+        return 1
+    if running and not args.force:
         print("ERROR: Zotero is running. Close it first (the DB takes an")
         print("       exclusive lock, and writes would be lost on exit).")
         return 1
 
-    path = snapshot()
-    connection = sqlite3.connect(path)
-    desired, current = build_plan(connection)
+    with snapshot(DB) as connection:
+        desired, current = build_plan(connection)
 
     all_items = set(desired) | set(current)
     to_add, to_remove = [], []
@@ -150,22 +140,22 @@ def main():
     for value in values:
         print(f"  {value}")
 
-    connection.close()
-
     if not args.apply:
         print("\ndry run; pass --apply to write")
         return 0
 
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        source = DB + suffix
-        if os.path.exists(source):
-            shutil.copy2(source, os.path.join(BACKUP_DIR, "zotero.sqlite" + suffix))
-    print(f"\nbacked up to {BACKUP_DIR}")
-
-    connection = sqlite3.connect(DB)
+    if not (to_add or to_remove):
+        print("Already in sync")
+        return 0
+    connection = sqlite3.connect(Path(DB).resolve().as_uri() + "?mode=rw", uri=True)
     try:
         connection.execute("BEGIN IMMEDIATE")
+        if build_plan(connection) != (desired, current):
+            connection.rollback()
+            print("ERROR: Plan changed. Preview again.")
+            return 1
+        folder = verified_backup(DB, BACKUP_DIR)
+        print(f"Backup verified in {folder}")
         cursor = connection.cursor()
 
         # Tag names are shared across items; reuse the existing tagID.
@@ -189,6 +179,11 @@ def main():
             if row:
                 cursor.execute("DELETE FROM itemTags WHERE itemID = ? AND tagID = ?",
                                (item_id, row[0]))
+        desired_now, current_now = build_plan(connection)
+        if desired_now != desired or current_now != desired:
+            connection.rollback()
+            print("ERROR: Tag verification failed. Rolled back.")
+            return 1
         connection.commit()
     except Exception:
         connection.rollback()
@@ -199,13 +194,12 @@ def main():
     print(f"committed: +{len(to_add)} -{len(to_remove)}")
 
     # Verification pass on a fresh snapshot.
-    connection = sqlite3.connect(snapshot())
-    desired2, current2 = build_plan(connection)
+    with snapshot(DB) as connection:
+        desired2, current2 = build_plan(connection)
     remaining = sum(len(desired2.get(i, set()) - current2.get(i, set())) for i in desired2)
     extra = sum(len(current2.get(i, set()) - desired2.get(i, set())) for i in current2)
     print(f"verify: missing={remaining}  stale={extra}")
-    connection.close()
-    return 0
+    return int(bool(remaining or extra))
 
 
 if __name__ == "__main__":

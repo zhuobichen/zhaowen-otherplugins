@@ -10,6 +10,8 @@ Usage:
     python mark_important.py --collections 深度学习  # mark a whole sub-collection
     python mark_important.py --collections 深度学习 --remove
 
+Examples preview the changes. Append --apply to write through MCP.
+
 Item keys are the 8-character Zotero keys shown in the column's tooltip and in
 ``zotero://select/library/items/<KEY>`` links.
 """
@@ -17,25 +19,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
-import shutil
-import tempfile
+from zotero_snapshot import snapshot
 import urllib.request
 from pathlib import Path
 
 ZOT = Path(r"E:\CodeProject\Zotero")
 MCP_URL = "http://127.0.0.1:23120/mcp"
 TAG = "▲"
-
-
-def snapshot() -> Path:
-    tmp = Path(tempfile.gettempdir()) / "zt_mark"
-    tmp.mkdir(exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        src = ZOT / ("zotero.sqlite" + suffix)
-        if src.exists():
-            shutil.copy2(src, tmp / ("zotero.sqlite" + suffix))
-    return tmp / "zotero.sqlite"
 
 
 def mcp(payload, session=None):
@@ -61,53 +51,56 @@ def mcp(payload, session=None):
 def call(session, tool, arguments):
     res, _ = mcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                   "params": {"name": tool, "arguments": arguments}}, session)
-    text = res.get("result", {}).get("content", [{}])[0].get("text", "{}")
+    result = res.get("result")
+    if res.get("error") or not isinstance(result, dict) or result.get("isError"):
+        raise RuntimeError(f"{tool}: MCP request failed")
     try:
-        return json.loads(text)
-    except Exception:
-        return {"raw": text}
+        data = json.loads(result["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{tool}: invalid MCP response") from exc
+    if not isinstance(data, dict) or not data or data.get("error"):
+        raise RuntimeError(f"{tool}: invalid or unsuccessful result")
+    return data
 
 
 def items_in(collection_name):
-    con = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
-    rows = con.execute(
-        """
-        SELECT i.key,
-          (SELECT idv.value FROM itemData id
-             JOIN itemDataValues idv ON idv.valueID = id.valueID
-             JOIN fields f ON f.fieldID = id.fieldID
-           WHERE id.itemID = i.itemID AND f.fieldName = 'title') AS title
-        FROM collections c
-        JOIN collectionItems ci ON ci.collectionID = c.collectionID
-        JOIN items i ON i.itemID = ci.itemID
-        JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
-        WHERE c.collectionName = ? AND it.typeName <> 'note'
-        ORDER BY title
-        """,
-        (collection_name,),
-    ).fetchall()
-    con.close()
+    with snapshot(ZOT / "zotero.sqlite") as con:
+        rows = con.execute(
+            """
+            SELECT i.key,
+              (SELECT idv.value FROM itemData id
+                 JOIN itemDataValues idv ON idv.valueID = id.valueID
+                 JOIN fields f ON f.fieldID = id.fieldID
+               WHERE id.itemID = i.itemID AND f.fieldName = 'title') AS title
+            FROM collections c
+            JOIN collectionItems ci ON ci.collectionID = c.collectionID
+            JOIN items i ON i.itemID = ci.itemID
+            JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
+            WHERE c.collectionName = ? AND it.typeName <> 'note'
+            ORDER BY title
+            """,
+            (collection_name,),
+        ).fetchall()
     return rows
 
 
 def marked():
-    con = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
-    rows = con.execute(
-        """
-        SELECT i.key,
-          (SELECT idv.value FROM itemData id
-             JOIN itemDataValues idv ON idv.valueID = id.valueID
-             JOIN fields f ON f.fieldID = id.fieldID
-           WHERE id.itemID = i.itemID AND f.fieldName = 'title') AS title
-        FROM items i
-        JOIN itemTags it ON it.itemID = i.itemID
-        JOIN tags t ON t.tagID = it.tagID
-        WHERE t.name = ?
-        ORDER BY title
-        """,
-        (TAG,),
-    ).fetchall()
-    con.close()
+    with snapshot(ZOT / "zotero.sqlite") as con:
+        rows = con.execute(
+            """
+            SELECT i.key,
+              (SELECT idv.value FROM itemData id
+                 JOIN itemDataValues idv ON idv.valueID = id.valueID
+                 JOIN fields f ON f.fieldID = id.fieldID
+               WHERE id.itemID = i.itemID AND f.fieldName = 'title') AS title
+            FROM items i
+            JOIN itemTags it ON it.itemID = i.itemID
+            JOIN tags t ON t.tagID = it.tagID
+            WHERE t.name = ?
+            ORDER BY title
+            """,
+            (TAG,),
+        ).fetchall()
     return rows
 
 
@@ -121,6 +114,8 @@ def main():
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
+    if args.add is not None and args.remove is not None:
+        parser.error("Use --add and --remove in separate invocations")
     if args.list or (not args.add and not args.remove and not args.collections):
         rows = marked()
         print(f"已标记 ▲ 的条目：{len(rows)}")
@@ -136,7 +131,7 @@ def main():
             targets.extend(k for k, _ in found)
     if args.add:
         targets.extend(args.add)
-    removing = bool(args.remove)
+    removing = args.remove is not None
     if args.remove:
         targets.extend(args.remove)
 
@@ -162,7 +157,7 @@ def main():
         else:
             ok += 1
     print(f"\n完成: 成功 {ok}  失败 {fail}")
-    return 0
+    return int(fail > 0)
 
 
 if __name__ == "__main__":

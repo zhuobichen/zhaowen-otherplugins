@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sqlite3
+from zotero_snapshot import snapshot
 import urllib.request
 from pathlib import Path
 
@@ -45,17 +45,6 @@ BODY_MARKERS = ("核心贡献", "核心结论", "主要发现", "主要结果", 
 
 # Sentence terminators: Chinese punctuation, or ". " before a capital / end.
 SENT_END = re.compile(r"[。！？；!?;]|\.(?=\s|$)")
-
-
-def snapshot() -> Path:
-    src = ZOT / "zotero.sqlite"
-    tmp = Path(ZOT.parent) / "_idx_snapshot.sqlite"
-    for suffix in ("", "-wal", "-shm"):
-        part = Path(str(src) + suffix)
-        if part.exists():
-            dest = Path(str(tmp) + suffix)
-            dest.write_bytes(part.read_bytes())
-    return tmp
 
 
 def strip_html(html: str) -> str:
@@ -203,11 +192,18 @@ def mcp(payload, session=None):
 def call(session, tool, arguments):
     res, _ = mcp({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                   "params": {"name": tool, "arguments": arguments}}, session)
-    text = res.get("result", {}).get("content", [{}])[0].get("text", "{}")
+    result = res.get("result")
+    if res.get("error") or not isinstance(result, dict) or result.get("isError"):
+        raise RuntimeError(f"{tool}: MCP request failed")
     try:
-        return json.loads(text)
-    except Exception:
-        return {"raw": text}
+        data = json.loads(result["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{tool}: invalid MCP response") from exc
+    if not isinstance(data, dict) or not data or data.get("error"):
+        raise RuntimeError(f"{tool}: invalid or unsuccessful result")
+    if data.get("success") is False:
+        raise RuntimeError(f"{tool}: write failed")
+    return data
 
 
 def main():
@@ -216,50 +212,50 @@ def main():
     parser.add_argument("--only", help="single sub-collection name or 'root > name'")
     args = parser.parse_args()
 
-    con = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
-    subs = discover(con)
-    if args.only:
-        subs = [s for s in subs if args.only in (s[2], s[3])]
-        if not subs:
-            print(f"no sub-collection matched {args.only!r}")
-            return 1
+    with snapshot(ZOT / "zotero.sqlite") as con:
+        subs = discover(con)
+        if args.only:
+            subs = [s for s in subs if args.only in (s[2], s[3])]
+            if not subs:
+                print(f"no sub-collection matched {args.only!r}")
+                return 1
 
-    plan = []
-    for cid, root, name, label in subs:
-        rows, col = load(con, cid)
-        plan.append({"id": cid, "root": root, "name": name,
-                     "label": label, "rows": rows, "collection": col})
-        print(f"{label:28s} {len(rows):3d} 篇  collection={col[0] if col else '?'} key={col[1] if col else '?'}")
-    con.close()
+        plan = []
+        for cid, root, name, label in subs:
+            rows, col = load(con, cid)
+            plan.append({"id": cid, "root": root, "name": name,
+                         "label": label, "rows": rows, "collection": col})
+            print(f"{label:28s} {len(rows):3d} 篇  collection={col[0] if col else '?'} key={col[1] if col else '?'}")
 
-    init, sid = mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                     "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                                "clientInfo": {"name": "batch", "version": "1"}}})
-    mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
-
-    # Locate existing index notes straight from the database.
-    # The note body is HTML, so a label containing ">" comes back as "&gt;";
-    # unescape before matching or every run would create a duplicate.
-    existing = {}
-    con2 = sqlite3.connect(f"file:{snapshot()}?mode=ro", uri=True)
-    for key, note in con2.execute("""
-        SELECT i.key, n.note FROM items i
-        JOIN itemNotes n ON n.itemID = i.itemID
-        WHERE n.parentItemID IS NULL
-          AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = i.itemID)
-    """):
-        m = re.search(r"分类索引：([^<\n]+)", note or "")
-        if m:
-            label = (m.group(1).strip()
-                     .replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
-            existing[label] = key
-    con2.close()
+        # Locate existing index notes straight from the database.
+        # The note body is HTML, so a label containing ">" comes back as "&gt;";
+        # unescape before matching or every run would create a duplicate.
+        existing = {}
+        for key, note in con.execute("""
+            SELECT i.key, n.note FROM items i
+            JOIN itemNotes n ON n.itemID = i.itemID
+            WHERE n.parentItemID IS NULL
+              AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = i.itemID)
+        """):
+            m = re.search(r"分类索引：([^<\n]+)", note or "")
+            if m:
+                label = (m.group(1).strip()
+                         .replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
+                if label in existing and args.apply and any(d["label"] == label for d in plan):
+                    raise RuntimeError("Multiple notes for the same label. Resolve duplicates first.")
+                existing[label] = key
     print(f"\n已有索引笔记: {len(existing)} 个")
 
     if not args.apply:
         print("\ndry run; pass --apply to write")
         return 0
 
+    init, sid = mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                                "clientInfo": {"name": "batch", "version": "1"}}})
+    mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+
+    failed = 0
     for data in plan:
         label = data["label"]
         note = build(label, data["rows"])
@@ -273,6 +269,7 @@ def main():
             key = res.get("data", {}).get("noteKey")
             action = "created"
         if not key:
+            failed += 1
             print(f"  {label}: FAILED")
             continue
         if data["collection"]:
@@ -280,7 +277,7 @@ def main():
                  {"collectionKey": data["collection"][1], "itemKeys": [key]})
         call(sid, "write_tag", {"action": "add", "itemKey": key, "tags": [TAG]})
         print(f"  {label:28s} {action} {key}  ({len(note)} chars)")
-    return 0
+    return int(failed > 0)
 
 
 if __name__ == "__main__":

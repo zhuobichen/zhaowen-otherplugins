@@ -1,43 +1,42 @@
-# Build the plugin into an installable .xpi.
-#
-# An .xpi is a plain zip with manifest.json at the root. PowerShell's
-# Compress-Archive refuses a non-.zip extension, so the archive is produced as
-# .zip and renamed -- that is the whole build.
-
+# Build the root Collection Tags plugin. Use ZIP paths on all platforms.
 $ErrorActionPreference = "Stop"
-# The script lives at the repository root, so it is its own source directory.
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $src = $PSScriptRoot
 $dist = Join-Path $src "dist"
-$name = "collection-tags"
-
-# Read the version out of the manifest so the artefact name stays in sync.
-$manifest = Get-Content (Join-Path $src "manifest.json") -Raw | ConvertFrom-Json
-$version = $manifest.version
-
-$stage = Join-Path $env:TEMP "collection-tags-build"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-# Copy only what the plugin needs; skip dist, .git and build scripts.
-$items = @("manifest.json", "bootstrap.js", "chrome")
-foreach ($item in $items) {
-    $from = Join-Path $src $item
-    if (Test-Path $from) {
-        Copy-Item $from -Destination $stage -Recurse -Force
-    }
-}
-
+$manifest = Get-Content (Join-Path $src "manifest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$zipPath = Join-Path $stage "$name.zip"
-$target = Join-Path $dist "$name-$version.xpi"
-if (Test-Path $target) { Remove-Item $target -Force }
+$target = Join-Path $dist "collection-tags-$($manifest.version).xpi"
+$stage = Join-Path $dist ([guid]::NewGuid().ToString() + ".tmp")
 
-Push-Location $stage
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
-Pop-Location
-Move-Item $zipPath $target -Force
-
+# Keep the last successful package until all files have been added and verified.
+try {
+    $files = @("manifest.json", "bootstrap.js")
+    $files += Get-ChildItem (Join-Path $src "chrome") -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($src.Length + 1)
+    }
+    $zip = [System.IO.Compression.ZipFile]::Open($stage, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($rel in $files) {
+            $entry = $rel.Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, (Join-Path $src $rel), $entry)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    $check = [System.IO.Compression.ZipFile]::OpenRead($stage)
+    try {
+        foreach ($icon in $manifest.icons.PSObject.Properties) {
+            if ($null -eq $check.GetEntry($icon.Value)) { throw "Missing archive entry: $($icon.Value)" }
+        }
+    } finally {
+        $check.Dispose()
+    }
+    Move-Item -LiteralPath $stage -Destination $target -Force
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
+}
 Write-Host "built: $target"
 Write-Host ("size : {0:N1} KB" -f ((Get-Item $target).Length / 1KB))
-Write-Host ""
 Write-Host "Install: Zotero -> Tools -> Add-ons -> gear icon -> Install Add-on From File"
