@@ -1,11 +1,13 @@
 """Offline, synthetic SQLite fixtures. No Zotero process, library or MCP endpoint."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import make_index_notes as notes
 import mark_important as marks
@@ -43,6 +45,7 @@ class ZoteroTests(unittest.TestCase):
         stack.enter_context(patch.object(sync, 'CACHE_DIR', str(root / 'cache'), create=True))
         stack.enter_context(patch.object(sync, 'zotero_running', return_value=False))
         stack.enter_context(patch.object(notes, 'ZOT', root))
+        stack.enter_context(patch.object(marks, 'ZOT', root))
         stack.enter_context(patch.object(notes, 'discover', return_value=[]))
         stack.enter_context(patch.object(notes, 'mcp', return_value=({}, 'mock')))
         stack.enter_context(patch.object(marks, 'mcp', return_value=({}, 'mock')))
@@ -114,6 +117,32 @@ class ZoteroTests(unittest.TestCase):
         with patch('sys.argv', ['mark', '--add', 'X', '--remove', 'Y', '--apply']):
             with self.assertRaises(SystemExit):
                 marks.main()
+        marks.mcp.assert_not_called()
+
+    def test_list_combined_with_any_write_flag_is_rejected(self):
+        # Before the guard, every case below matched `if args.list or ...`, so it
+        # printed the marked items and returned 0 without touching MCP: the exit
+        # status looked like a completed write.
+        for flags in (['--add', 'X'], ['--remove', 'KEY'], ['--collections', 'leaf'],
+                      ['--apply']):
+            with self.subTest(flags=flags):
+                error = io.StringIO()
+                with patch('sys.argv', ['mark', '--list', *flags, '--apply']), \
+                     contextlib.redirect_stderr(error), \
+                     self.assertRaises(SystemExit) as raised:
+                    marks.main()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn('--list', error.getvalue())
+        marks.mcp.assert_not_called()
+
+    def test_list_alone_still_reports(self):
+        output = io.StringIO()
+        with patch('sys.argv', ['mark', '--list']), \
+             patch.object(marks, 'marked', return_value=[('KEY', 'title')]) as marked, \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(marks.main(), 0)
+        marked.assert_called_once()
+        self.assertIn('KEY', output.getvalue())
         marks.mcp.assert_not_called()
 
     def test_documented_collection_remove_uses_remove(self):
@@ -240,6 +269,46 @@ class ZoteroTests(unittest.TestCase):
             module.mcp.return_value = ({"error": {"code": -1}}, 'mock')
             with self.assertRaises(RuntimeError):
                 module.call('mock', 'test', {})
+
+
+class XpiPackageTests(unittest.TestCase):
+    """The committed .xpi must be the current build, not a stale archive.
+
+    The retired 23.3.2 package stored its entries as ``chrome\\content\\...`` and
+    kept the old ``zhaowen-skill`` homepage. ``ZipInfo.filename`` is normalised
+    to forward slashes by the stdlib, so only ``orig_filename`` shows what the
+    archive really contains.
+    """
+
+    root = Path(__file__).resolve().parent
+
+    def packaged(self):
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8-sig"))
+        path = self.root / "dist" / f"collection-tags-{manifest['version']}.xpi"
+        if not path.exists():
+            self.skipTest(f"not built yet: {path}")
+        archive = zipfile.ZipFile(path)
+        self.addCleanup(archive.close)
+        return manifest, archive
+
+    def test_entries_use_forward_slashes(self):
+        _, archive = self.packaged()
+        entries = [info.orig_filename for info in archive.infolist()]
+        self.assertEqual([name for name in entries if "\\" in name], [])
+        self.assertIn("manifest.json", entries)
+        self.assertIn("bootstrap.js", entries)
+
+    def test_packaged_manifest_matches_source(self):
+        manifest, archive = self.packaged()
+        packaged = json.loads(archive.read("manifest.json").decode("utf-8-sig"))
+        self.assertEqual(packaged["version"], manifest["version"])
+        self.assertEqual(packaged["homepage_url"], manifest["homepage_url"])
+        for icon in manifest["icons"].values():
+            self.assertIn(icon, archive.namelist())
+
+    def test_archive_extracts(self):
+        _, archive = self.packaged()
+        self.assertIsNone(archive.testzip())
 
 
 if __name__ == '__main__':

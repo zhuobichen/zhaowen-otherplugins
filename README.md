@@ -51,13 +51,16 @@ Zotero 的自定义列 API 没有 comparator，树是按 `dataProvider` 返回�
 
 ## 安装
 
-建议先用下方构建命令从源码重新打包。已有 23.3.x 安装包内的图标路径使用 Windows 分隔符，部分环境可能无法读取。
+`dist/` 里只保留当前版本的安装包，由下方构建命令生成，可直接下载安装。
 
-1. 下载 [`dist/collection-tags-23.3.2.xpi`](dist/collection-tags-23.3.2.xpi)
+1. 下载 [`dist/collection-tags-23.3.3.xpi`](dist/collection-tags-23.3.3.xpi)
 2. Zotero → 工具 → 插件 → 右上角齿轮 → **Install Add-on From File...**
 3. 选择下载的 `.xpi`，重启 Zotero
 
 列默认可见。若被隐藏，右键表头 → 勾选 **Category**。
+
+已装过 23.3.2 或更早版本的，覆盖安装本版即可：那些包内的图标路径写成了 Windows
+反斜杠（`chrome\content\...`），部分环境读不到，23.3.3 起改为正斜杠。
 
 ## 兼容性
 

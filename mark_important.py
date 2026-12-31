@@ -11,6 +11,8 @@ Usage:
     python mark_important.py --collections 深度学习 --remove
 
 Examples preview the changes. Append --apply to write through MCP.
+--list only reports, so it is rejected when combined with --add / --remove /
+--collections / --apply instead of silently listing and exiting 0.
 
 Item keys are the 8-character Zotero keys shown in the column's tooltip and in
 ``zotero://select/library/items/<KEY>`` links.
@@ -116,6 +118,19 @@ def main():
 
     if args.add is not None and args.remove is not None:
         parser.error("Use --add and --remove in separate invocations")
+    if args.list:
+        # --list only reports; letting it share an invocation with a write would
+        # take the read branch and still exit 0, so the caller could not tell a
+        # listing from a completed write.
+        conflicts = [opt for opt, given in (
+            ("--add", args.add is not None),
+            ("--remove", args.remove is not None),
+            ("--collections", args.collections is not None),
+            ("--apply", args.apply),
+        ) if given]
+        if conflicts:
+            parser.error("--list only prints the marked items and writes nothing; "
+                         f"drop {', '.join(conflicts)} to list, or drop --list to write")
     if args.list or (not args.add and not args.remove and not args.collections):
         rows = marked()
         print(f"已标记 ▲ 的条目：{len(rows)}")
