@@ -136,6 +136,105 @@ class ZoteroTests(unittest.TestCase):
         self.assertNotEqual(self.run_sync('--apply'), 0)
         self.assertFalse(self.backups.exists())
 
+    def run_notes(self, *flags):
+        with patch('sys.argv', ['notes', *flags]):
+            return notes.main()
+
+    def add_note(self, key, html):
+        """A top-level (parentless) note plus its items row."""
+        item = self.conn.execute('SELECT COALESCE(MAX(itemID),0)+1 FROM items').fetchone()[0]
+        self.conn.execute("INSERT INTO items VALUES (?,?,?)", (item, 2, key))
+        self.conn.execute("INSERT INTO itemNotes VALUES (?,NULL,?)", (item, html))
+        self.conn.commit()
+
+    def note_run(self, plan, *flags):
+        """Run the note builder against a synthetic plan; return write_note/call mocks."""
+        with patch.object(notes, 'discover', return_value=plan), \
+             patch.object(notes, 'load', return_value=([], (1, 'COLKEY'))), \
+             patch.object(notes, 'call', return_value={'data': {'noteKey': 'NEW'}}) as call:
+            code = self.run_notes(*flags)
+        return code, call
+
+    @staticmethod
+    def actions(call):
+        """[(tool, arguments)] in call order."""
+        return [(c.args[1], c.args[2]) for c in call.call_args_list]
+
+    def test_hand_written_index_note_is_never_updated(self):
+        self.add_note('HAND', '<h1>分类索引：leaf</h1><p>我的手工正文</p>')
+        code, call = self.note_run([(1, '应用', 'leaf', 'leaf')], '--apply')
+        self.assertEqual(code, 0)
+        self.assertEqual([a for a in self.actions(call) if a[0] == 'write_note'], [])
+        body = self.conn.execute(
+            "SELECT note FROM itemNotes WHERE parentItemID IS NULL").fetchone()[0]
+        self.assertIn('我的手工正文', body)
+
+    def test_generated_index_note_is_updated_in_place(self):
+        self.add_note('GEN',
+                      '<h1>分类索引：leaf</h1>'
+                      f'<p>{notes.GENERATED_MARK} —— 自动生成</p>'
+                      '<p>本笔记由分类子集 leaf 自动汇总，共 1 篇。</p>')
+        code, call = self.note_run([(1, '应用', 'leaf', 'leaf')], '--apply')
+        self.assertEqual(code, 0)
+        writes = [a for a in self.actions(call) if a[0] == 'write_note']
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][1]['action'], 'update')
+        self.assertEqual(writes[0][1]['noteKey'], 'GEN')
+        self.assertIn(notes.GENERATED_MARK, writes[0][1]['content'])
+        self.assertEqual(set(writes[0][1]), {'action', 'noteKey', 'content'})
+        tags = [t for tool, arg in self.actions(call) if tool == 'write_tag'
+                for t in arg['tags']]
+        self.assertIn(notes.GENERATED_TAG, tags)
+
+    def test_generated_marker_tag_alone_is_enough(self):
+        self.add_note('TAGGED', '<h1>分类索引：leaf</h1><p>旧版本</p>')
+        self.conn.execute("INSERT INTO tags(name) VALUES (?)", (notes.GENERATED_TAG,))
+        tag_id = self.conn.execute("SELECT tagID FROM tags WHERE name = ?",
+                                   (notes.GENERATED_TAG,)).fetchone()[0]
+        item = self.conn.execute("SELECT itemID FROM items WHERE key = 'TAGGED'").fetchone()[0]
+        self.conn.execute("INSERT INTO itemTags VALUES (?,?,0)", (item, tag_id))
+        self.conn.commit()
+        code, call = self.note_run([(1, '应用', 'leaf', 'leaf')], '--apply')
+        self.assertEqual(code, 0)
+        writes = [a for a in self.actions(call) if a[0] == 'write_note']
+        self.assertEqual([w[1]['noteKey'] for w in writes], ['TAGGED'])
+
+    def test_nested_h1_markup_still_identified(self):
+        # Zotero may re-serialise a heading with inline tags inside it; a marker
+        # note must stay updatable, otherwise every run would duplicate it.
+        self.add_note('SPAN',
+                      '<h1><span>分类索引：leaf</span></h1>'
+                      f'<p>{notes.GENERATED_MARK}</p>')
+        code, call = self.note_run([(1, '应用', 'leaf', 'leaf')], '--apply')
+        self.assertEqual(code, 0)
+        writes = [a for a in self.actions(call) if a[0] == 'write_note']
+        self.assertEqual([w[1]['noteKey'] for w in writes], ['SPAN'])
+
+    def test_legacy_unmarked_index_note_is_skipped_without_adopt(self):
+        self.add_note('LEGACY',
+                      '<h1>分类索引：leaf</h1>'
+                      '<p>本笔记由分类子集 leaf 自动汇总，共 1 篇。</p>'
+                      '<h2>文献列表</h2>')
+        code, call = self.note_run([(1, '应用', 'leaf', 'leaf')], '--apply')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.actions(call), [])
+        body = self.conn.execute(
+            "SELECT note FROM itemNotes WHERE parentItemID IS NULL").fetchone()[0]
+        self.assertIn('自动汇总', body)
+
+    def test_adopt_takes_over_only_structurally_generated_notes(self):
+        self.add_note('LEGACY',
+                      '<h1>分类索引：leaf</h1>'
+                      '<p>本笔记由分类子集 leaf 自动汇总，共 1 篇。</p>'
+                      '<h2>文献列表</h2>')
+        self.add_note('HAND', '<h1>分类索引：other</h1><p>我的手工正文</p>')
+        plan = [(1, '应用', 'leaf', 'leaf'), (2, '应用', 'other', 'other')]
+        code, call = self.note_run(plan, '--adopt', '--apply')
+        self.assertEqual(code, 0)
+        writes = [a for a in self.actions(call) if a[0] == 'write_note']
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][1]['noteKey'], 'LEGACY')
+
     def test_mcp_error_is_not_success(self):
         for module in [marks, notes]:
             module.mcp.return_value = ({"error": {"code": -1}}, 'mock')

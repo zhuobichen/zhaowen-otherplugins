@@ -5,6 +5,7 @@ Usage:
     python make_index_notes.py --apply         # write / update the notes
     python make_index_notes.py --only 深度学习 --apply
     python make_index_notes.py --only "综述 > 机器学习" --apply
+    python make_index_notes.py --adopt --apply   # take over pre-marker notes
 
 Each note lists every item in the sub-collection with a clickable
 ``zotero://select/library/items/KEY`` link and a one-paragraph summary taken
@@ -20,14 +21,28 @@ Sub-collections are discovered from the database (no hardcoded list), keyed by
 collectionID, so two collections that share a name (``方法 > 机器学习`` and
 ``综述 > 机器学习``) no longer collide.
 
-Idempotent: an existing ``分类索引：<label>`` note is updated in place rather
-than duplicated.
+Identifying our own notes (v3 — never overwrite somebody else's note):
+  A top-level note is only rewritten when ALL of these hold:
+    1. its first heading is exactly ``分类索引：<label>``;
+    2. ``<label>`` is a label this run actually plans to write;
+    3. it carries the generation marker — the body line ``make_index_notes:generated``
+       or the tag ``make_index_notes/generated``, both written by this script.
+  Notes that look like an index note but carry no marker are reported and left
+  untouched (a hand-written note may legitimately contain the string). They also
+  block creating a new note for that label, so no duplicates appear.
+  Legacy notes written before the marker existed can be taken over in place with
+  ``--adopt``, which additionally requires the body to carry this script's own
+  structure (``自动汇总`` + ``文献列表``). Hand-written text never matches that.
+
+Idempotent: an existing marked index note is updated in place rather than
+duplicated.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import sqlite3
 from zotero_snapshot import snapshot
 import urllib.request
 from pathlib import Path
@@ -36,6 +51,19 @@ ZOT = Path(r"E:\CodeProject\Zotero")
 MCP_URL = "http://127.0.0.1:23120/mcp"
 TAG = "分类索引"
 SUMMARY_LIMIT = 320
+
+# Machine-readable proof that a note was written by this script. A top-level
+# note is only ever updated in place when it carries one of these.
+GENERATED_MARK = "make_index_notes:generated"
+GENERATED_TAG = "make_index_notes/generated"
+LABEL_PREFIX = "分类索引："
+
+# First heading of a note, whether it is stored HTML or still-markdown text.
+HEADING = re.compile(r"<h1[^>]*>(.*?)</h1>|^[ \t]*#[ \t]+([^\n]*)$", re.I | re.M | re.S)
+
+# Phrases only build() emits: the structural half of the legacy (--adopt) check,
+# so a hand-written note that merely repeats the label is never taken over.
+BODY_SIGNATURE = ("自动汇总", "文献列表")
 
 # Top-level containers we index under. Sub-collections of anything else are ignored.
 ROOTS = ("应用", "方法", "综述")
@@ -67,6 +95,75 @@ def drop_boilerplate(text: str) -> str:
     if m:
         return text[m.end():].strip()
     return text
+
+
+def first_heading(html: str) -> str:
+    """Text of the note's first heading (``<h1>`` in HTML, or a leading ``# ``)."""
+    m = HEADING.search(html or "")
+    if not m:
+        return ""
+    raw = m.group(1) if m.group(1) is not None else m.group(2)
+    return strip_html(raw).strip()
+
+
+def heading_label(html: str):
+    """Label when the *first* heading is ``分类索引：<label>``, else ``None``."""
+    text = first_heading(html)
+    for prefix in (LABEL_PREFIX, "分类索引:"):
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return None
+
+
+def body_looks_generated(html: str) -> bool:
+    """True only when the body carries this script's own fixed phrases."""
+    text = strip_html(html)
+    return all(phrase in text for phrase in BODY_SIGNATURE)
+
+
+def note_tags(con, item_id: int) -> set:
+    """Tags of one note; empty when the tag tables are not readable."""
+    try:
+        rows = con.execute(
+            "SELECT t.name FROM itemTags it JOIN tags t ON t.tagID = it.tagID "
+            "WHERE it.itemID = ?", (item_id,))
+        return {row[0] for row in rows}
+    except sqlite3.Error:
+        return set()
+
+
+def scan_existing(con, known_labels):
+    """Classify every live top-level note into ours / not-provably-ours.
+
+    Returns ``(owned, candidates, duplicates)``:
+
+    ``owned``       ``{label: noteKey}`` — marker present, safe to update.
+    ``candidates``  ``[{'key', 'label', 'generated'}]`` — looks like an index note
+                    but has no marker; never overwritten, only reported.
+    ``duplicates``  ``[(label, noteKey)]`` — extra owned notes sharing a label.
+    """
+    owned, candidates, duplicates = {}, [], []
+    labels = set(known_labels)
+    for item_id, key, note in con.execute("""
+        SELECT i.itemID, i.key, n.note FROM items i
+        JOIN itemNotes n ON n.itemID = i.itemID
+        WHERE n.parentItemID IS NULL
+          AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = i.itemID)
+    """):
+        html = note or ""
+        # The note body is HTML, so a label containing ">" comes back as "&gt;";
+        # heading_label() unescapes before comparing.
+        label = heading_label(html)
+        if not label or label not in labels:
+            continue
+        if GENERATED_MARK not in html and GENERATED_TAG not in note_tags(con, item_id):
+            candidates.append({"key": key, "label": label,
+                               "generated": body_looks_generated(html)})
+        elif label in owned:
+            duplicates.append((label, key))
+        else:
+            owned[label] = key
+    return owned, candidates, duplicates
 
 
 def summarize(html: str, limit: int = SUMMARY_LIMIT) -> str:
@@ -149,6 +246,9 @@ def build(label: str, rows) -> str:
     lines = [
         f"# 分类索引：{label}",
         "",
+        f"{GENERATED_MARK} —— 本笔记由 make_index_notes.py 生成，"
+        "重复运行会覆盖更新，请勿在正文里保留手工修改。",
+        "",
         f"本笔记由分类子集 `{label}` 自动汇总，共 {len(rows)} 篇。点击标题跳转到条目。",
         "",
         f"- 有笔记：{len(note_has)} 篇",
@@ -210,6 +310,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--only", help="single sub-collection name or 'root > name'")
+    parser.add_argument("--adopt", action="store_true",
+                        help="take over pre-marker index notes whose body still "
+                             "matches this script's own structure")
     args = parser.parse_args()
 
     with snapshot(ZOT / "zotero.sqlite") as con:
@@ -227,23 +330,39 @@ def main():
                          "label": label, "rows": rows, "collection": col})
             print(f"{label:28s} {len(rows):3d} 篇  collection={col[0] if col else '?'} key={col[1] if col else '?'}")
 
-        # Locate existing index notes straight from the database.
-        # The note body is HTML, so a label containing ">" comes back as "&gt;";
-        # unescape before matching or every run would create a duplicate.
-        existing = {}
-        for key, note in con.execute("""
-            SELECT i.key, n.note FROM items i
-            JOIN itemNotes n ON n.itemID = i.itemID
-            WHERE n.parentItemID IS NULL
-              AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = i.itemID)
-        """):
-            m = re.search(r"分类索引：([^<\n]+)", note or "")
-            if m:
-                label = (m.group(1).strip()
-                         .replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
-                if label in existing and args.apply and any(d["label"] == label for d in plan):
-                    raise RuntimeError("Multiple notes for the same label. Resolve duplicates first.")
+        # Locate existing index notes straight from the database. Only notes that
+        # carry our generation marker are ever rewritten; anything else that looks
+        # like an index note is reported and left untouched (a person may
+        # legitimately write "分类索引：<label>" by hand).
+        existing, candidates, duplicates = scan_existing(
+            con, [d["label"] for d in plan])
+
+        planned = {d["label"] for d in plan}
+        blocked = {}
+        for cand in candidates:
+            label, key = cand["label"], cand["key"]
+            if args.adopt and cand["generated"]:
+                if label in existing and args.apply and label in planned:
+                    raise RuntimeError("Multiple notes for the same label. "
+                                       "Resolve duplicates first.")
                 existing[label] = key
+                print(f"  采纳旧索引笔记（--adopt）{label} -> {key}")
+                continue
+            blocked.setdefault(label, []).append(key)
+            why = ("正文结构与本脚本不符，--adopt 也不采纳" if args.adopt
+                   else "无生成标记，不覆盖")
+            print(f"  跳过疑似非脚本索引笔记：{label} key={key}（{why}）")
+        for label, key in duplicates:
+            if args.apply and label in planned:
+                raise RuntimeError("Multiple notes for the same label. "
+                                   "Resolve duplicates first.")
+            print(f"  重复索引笔记：{label} key={key}")
+        if blocked:
+            print("  以下 label 本次不新建笔记，以免与已有笔记重复："
+                  + ", ".join(sorted(blocked)))
+            print(f"  若确认那是本脚本生成的旧笔记：在正文加一行 {GENERATED_MARK} "
+                  f"或打上标签 {GENERATED_TAG}，")
+            print("  或显式加 --adopt 让脚本按正文结构判定后接管。")
     print(f"\n已有索引笔记: {len(existing)} 个")
 
     if not args.apply:
@@ -258,6 +377,9 @@ def main():
     failed = 0
     for data in plan:
         label = data["label"]
+        if label in blocked:
+            print(f"  {label:28s} SKIPPED（已有未标记的疑似笔记，见上面的提示）")
+            continue
         note = build(label, data["rows"])
         title_key = existing.get(label)
         if title_key:
@@ -276,6 +398,8 @@ def main():
             call(sid, "add_items_to_collection",
                  {"collectionKey": data["collection"][1], "itemKeys": [key]})
         call(sid, "write_tag", {"action": "add", "itemKey": key, "tags": [TAG]})
+        call(sid, "write_tag", {"action": "add", "itemKey": key,
+                                "tags": [GENERATED_TAG]})
         print(f"  {label:28s} {action} {key}  ({len(note)} chars)")
     return int(failed > 0)
 

@@ -97,9 +97,21 @@ python sync_collections_to_tags.py --apply    # 写入
 ```powershell
 python make_index_notes.py --only 深度学习      # 先看某一个
 python make_index_notes.py --apply             # 全部写入
+python make_index_notes.py --adopt --apply     # 接管加标记之前生成的旧索引笔记
 ```
 
 笔记会自动加入对应子集合并打上 `分类索引` 标签。重复运行是更新而不是新建。
+
+**只改写自己生成的笔记。** 一篇顶层笔记要同时满足三条才会被 `--apply` 覆盖：
+首个标题正好是 `分类索引：<label>`、`<label>` 在本次要写的集合里、正文里有生成标记
+`make_index_notes:generated`（或标签 `make_index_notes/generated`）。缺标记的笔记一律不覆盖，
+只在输出里列成「跳过疑似非脚本索引笔记」，并且该 label 本次也不新建笔记，避免出现两篇同名索引。
+
+早期版本生成的笔记没有标记，第一次升级后会被当成「疑似非脚本」跳过。确认那些确实是脚本生成的，
+二选一：在正文加一行 `make_index_notes:generated`（或打标签 `make_index_notes/generated`），
+或者显式加 `--adopt`。`--adopt` 还会核对正文结构（必须同时含「自动汇总」和「文献列表」），
+结构不符的手写笔记即使加了 `--adopt` 也不会被接管。
+
 配合插件的「笔记置顶」特性：点 Category 列标题，索引笔记固定排第一，
 下面是该子类的全部文献。
 
